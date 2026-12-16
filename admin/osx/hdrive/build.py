@@ -9,7 +9,6 @@ import json
 import os
 from pathlib import Path
 import re
-import shutil
 import subprocess
 import sys
 import tempfile
@@ -53,14 +52,6 @@ def prepare(repo, build_dir, commit):
     branding = source / 'NEXTCLOUD.cmake'
     replace_once(branding, r'(set\(\s*DEVELOPMENT_TEAM\s+")[^"]+', lambda match: match[1] + 'BTQQVL2S6N')
     replace_once(branding, r'(set\(\s*APPLICATION_REV_DOMAIN\s+")[^"]+', lambda match: match[1] + BUNDLE_ID)
-    converter = shutil.which('rsvg-convert')
-    if not converter:
-        raise RuntimeError('rsvg-convert is required (existing librsvg installation).')
-    icons = source / 'cmake/modules/GenerateIconsUtils.cmake'
-    icons.write_text(f'set(SVG_CONVERTER "{converter}" CACHE FILEPATH "hdrive icon converter" FORCE)\n' + icons.read_text())
-    replace_once(source / 'admin/osx/mac-crafter/Sources/Commands/Build.swift',
-                 re.escape('try await installIfMissing("inkscape", "brew install inkscape")'),
-                 'try await installIfMissing("rsvg-convert", "brew install librsvg")')
     replace_once(source / 'admin/osx/mac-crafter/Sources/Commands/Build.swift',
                  r'if dev \{\n            appName \+= "Dev"',
                  'if dev && appName == "Nextcloud" {\n            appName += "Dev"')

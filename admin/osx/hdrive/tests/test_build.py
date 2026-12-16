@@ -94,8 +94,8 @@ class PreparationTests(unittest.TestCase):
             self.assertIn('APPLICATION_REV_DOMAIN "com.nextcloud.desktopclient.findertest"', (state / 'source/NEXTCLOUD.cmake').read_text())
             import json
             self.assertEqual(json.loads((state / 'source/admin/osx/hdrive/build-info.json').read_text())['commit'], commit)
-            self.assertIn('SVG_CONVERTER', (state / 'source/cmake/modules/GenerateIconsUtils.cmake').read_text().splitlines()[0])
-            self.assertNotIn('installIfMissing("inkscape"', (state / 'source/admin/osx/mac-crafter/Sources/Commands/Build.swift').read_text())
+            icons = 'cmake/modules/GenerateIconsUtils.cmake'
+            self.assertEqual((state / 'source' / icons).read_bytes(), (repo / icons).read_bytes())
             self.assertIn('if dev && appName == "Nextcloud"', (state / 'source/admin/osx/mac-crafter/Sources/Commands/Build.swift').read_text())
             self.assertEqual((repo / 'NEXTCLOUD.cmake').read_text(), 'uncommitted')
 
