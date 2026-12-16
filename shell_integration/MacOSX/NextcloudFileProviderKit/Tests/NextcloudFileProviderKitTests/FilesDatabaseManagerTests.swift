@@ -3,8 +3,10 @@
 
 @preconcurrency import FileProvider
 import Foundation
+import GRDB
 @testable import NextcloudFileProviderKit
 import NextcloudFileProviderKitMocks
+import os
 import RealmSwift
 import TestInterface
 import XCTest
@@ -199,7 +201,7 @@ final class FilesDatabaseManagerTests: NextcloudFileProviderKitTestCase {
         )
 
         // Directory ocIds are ignored — only a file's materialization feeds an
-        // ancestor's displayEvict.
+        // ancestor's displayEvictDescendants.
         XCTAssertTrue(
             Self.dbManager.ancestorContainerIdentifiers(ofFileItemsWithOcIds: ["subfolder-1"]).isEmpty
         )
@@ -483,7 +485,7 @@ final class FilesDatabaseManagerTests: NextcloudFileProviderKitTestCase {
             try Self.dbManager.insertForTesting(folder)
             var original = SendableItemMetadata(ocId: "child-\(status.rawValue)", fileName: "child.txt", account: Self.account)
             original.serverUrl = folder.remotePath()
-            original.uploaded = true
+            original.uploaded = status != .uploadError
             original.downloaded = true
             original.keepDownloaded = true
             original.visitedDirectory = true
@@ -1870,9 +1872,10 @@ final class FilesDatabaseManagerTests: NextcloudFileProviderKitTestCase {
         childOfDeletedDirOld.downloaded = true
         Self.dbManager.addItemMetadata(childOfDeletedDirOld)
 
-        // Child of deleted folder with RECENT sync time - should be included in deleted
+        // Child of deleted folder tombstoned with it, with RECENT sync time - should be included in deleted
         var childOfDeletedDirRecent = SendableItemMetadata(ocId: "childOfDeletedRecent", fileName: "childDelRecent.txt", account: Self.account)
         childOfDeletedDirRecent.serverUrl = Self.account.davFilesUrl + "/DeletedDir"
+        childOfDeletedDirRecent.deleted = true
         childOfDeletedDirRecent.syncTime = recentSyncDate
         childOfDeletedDirRecent.downloaded = false // Not materialised
         Self.dbManager.addItemMetadata(childOfDeletedDirRecent)
@@ -1882,12 +1885,14 @@ final class FilesDatabaseManagerTests: NextcloudFileProviderKitTestCase {
         nestedFolderInDeleted.directory = true
         nestedFolderInDeleted.visitedDirectory = false
         nestedFolderInDeleted.serverUrl = Self.account.davFilesUrl + "/DeletedDir"
+        nestedFolderInDeleted.deleted = true
         nestedFolderInDeleted.syncTime = recentSyncDate
         Self.dbManager.addItemMetadata(nestedFolderInDeleted)
 
         // Deep nested item under deleted structure
         var deepNestedInDeleted = SendableItemMetadata(ocId: "deepNestedInDeleted", fileName: "deepNested.txt", account: Self.account)
         deepNestedInDeleted.serverUrl = Self.account.davFilesUrl + "/DeletedDir/NestedFolder"
+        deepNestedInDeleted.deleted = true
         deepNestedInDeleted.syncTime = recentSyncDate
         deepNestedInDeleted.downloaded = false
         Self.dbManager.addItemMetadata(deepNestedInDeleted)
@@ -1953,7 +1958,7 @@ final class FilesDatabaseManagerTests: NextcloudFileProviderKitTestCase {
         // Should include the deleted materialized directory
         XCTAssertTrue(deletedIds.contains("deletedDir"), "Deleted materialized directory should be included")
 
-        // Should include children/descendants with recent sync under deleted paths
+        // Should include tombstoned children/descendants with recent sync under deleted paths
         XCTAssertTrue(deletedIds.contains("childOfDeletedRecent"), "Child of deleted dir with recent sync should be included")
         XCTAssertTrue(deletedIds.contains("nestedFolderInDeleted"), "Nested folder under deleted dir should be included")
         XCTAssertTrue(deletedIds.contains("deepNestedInDeleted"), "Deep nested item under deleted structure should be included")
@@ -2089,7 +2094,7 @@ final class FilesDatabaseManagerTests: NextcloudFileProviderKitTestCase {
         var fresh = SendableItemMetadata(ocId: "freshOcId", fileName: "upload-in-progress.bin", account: account)
         fresh.uploaded = true
 
-        _ = Self.dbManager.depth1ReadUpdateItemMetadatas(
+        let changes = Self.dbManager.depth1ReadUpdateItemMetadatas(
             account: account.ncKitAccount,
             serverUrl: account.davFilesUrl,
             updatedMetadatas: [rootMetadata, fresh],
@@ -2097,10 +2102,11 @@ final class FilesDatabaseManagerTests: NextcloudFileProviderKitTestCase {
         )
 
         let storedInFlight = try XCTUnwrap(Self.dbManager.itemMetadata(ocId: "uploading"))
-        XCTAssertFalse(storedInFlight.deleted, "In-flight sibling should not be soft-deleted")
-
-        let storedFresh = try XCTUnwrap(Self.dbManager.itemMetadata(ocId: "freshOcId"))
-        XCTAssertFalse(storedFresh.deleted, "Fresh row should be inserted alongside the in-flight one")
+        XCTAssertFalse(storedInFlight.deleted)
+        XCTAssertEqual(storedInFlight.status, Status.uploading.rawValue)
+        XCTAssertFalse(storedInFlight.uploaded)
+        XCTAssertTrue(try XCTUnwrap(changes).hasDeferredRemoteChanges)
+        XCTAssertNil(Self.dbManager.itemMetadata(ocId: "freshOcId"))
     }
 
     func testStartupCleanupDeduplicatesSeededDuplicate() throws {
@@ -2524,10 +2530,16 @@ final class FilesDatabaseManagerTests: NextcloudFileProviderKitTestCase {
         XCTAssertEqual(page.count, 1)
         let returned = try XCTUnwrap(page.first)
 
+        let current = Self.dbManager.itemMetadata(ocId: ocId)
         XCTAssertEqual(
-            Self.dbManager.itemMetadata(ocId: ocId)?.syncTime, firstSeen,
+            current?.isInSameDatabaseStoreableRemoteState(rescanned), true,
             "An unchanged row must not be rewritten."
         )
+        XCTAssertEqual(
+            current?.syncTime, rescanned.syncTime,
+            "Only the stamp moves, so a listing can tell the children it returned from the ones it did not."
+        )
+        XCTAssertGreaterThan(rescanned.syncTime, firstSeen, "Precondition: the listing is newer than the stored row.")
         XCTAssertEqual(returned.ocId, ocId, "The merged metadata must still be returned to the caller.")
         XCTAssertEqual(returned.etag, "v1")
         XCTAssertEqual(returned.syncTime, rescanned.syncTime)
@@ -2548,6 +2560,219 @@ final class FilesDatabaseManagerTests: NextcloudFileProviderKitTestCase {
         let stored = Self.dbManager.itemMetadata(ocId: ocId)
         XCTAssertEqual(stored?.etag, "v2", "A real remote change must still be persisted.")
         XCTAssertEqual(stored?.syncTime, later)
+    }
+
+    func testCompleteListingDefersAReplacementAtAPendingUploadName() throws {
+        let db = Self.dbManager
+        var pending = SendableItemMetadata(ocId: "pending", fileName: "report.txt", account: Self.account)
+        pending.status = Status.uploadError.rawValue
+        pending.uploaded = false
+        pending.session = UploadRecovery.conflict(needsRefresh: true).makeSessionIdentifier()
+        db.addItemMetadata(pending)
+        var replacement = SendableItemMetadata(ocId: "replacement", fileName: pending.fileName, account: Self.account)
+        replacement.uploaded = true
+
+        var removed = SendableItemMetadata(ocId: "removed", fileName: "removed.txt", account: Self.account)
+        removed.uploaded = true
+        db.addItemMetadata(removed)
+        var unrelated = SendableItemMetadata(ocId: "unrelated", fileName: "unrelated.txt", account: Self.account)
+        unrelated.uploaded = true
+
+        let changes = try XCTUnwrap(readRoot(listing: replacement, unrelated))
+        XCTAssertTrue(changes.hasDeferredRemoteChanges)
+        XCTAssertTrue(changes.created.contains { $0.ocId == unrelated.ocId })
+        XCTAssertTrue(changes.deleted.contains { $0.ocId == removed.ocId })
+        XCTAssertNil(db.itemMetadata(ocId: replacement.ocId))
+        XCTAssertEqual(db.itemMetadata(ocId: pending.ocId)?.session, pending.session)
+        XCTAssertEqual(db.itemMetadata(ocId: pending.ocId)?.deleted, false)
+
+        db.removeItemMetadata(ocId: pending.ocId)
+        let createdIds = try XCTUnwrap(readRoot(listing: replacement)?.created.map(\.ocId))
+        XCTAssertTrue(createdIds.contains(replacement.ocId))
+        XCTAssertEqual(db.itemMetadata(ocId: replacement.ocId)?.deleted, false)
+    }
+
+    func testKnownFilesDoNotRequireAConflictCopyReceiptLookup() throws {
+        let manager = Self.dbManager
+        let folderSize = 500
+        let children = (0 ..< folderSize).map { index in
+            var child = SendableItemMetadata(ocId: "known-\(index)", fileName: "known-\(index).txt", account: Self.account)
+            child.uploaded = true
+            return child
+        }
+        _ = try reconcileRoot(children: children, readStartedAt: Date())
+
+        let receiptReads = OSAllocatedUnfairLock(initialState: 0)
+        manager.writer.writeWithoutTransaction { db in
+            db.trace { event in
+                if String(describing: event).contains("\"session\" IS NOT NULL") {
+                    receiptReads.withLock { $0 += 1 }
+                }
+            }
+        }
+        defer { manager.writer.writeWithoutTransaction { $0.trace(options: []) } }
+
+        let full = try reconcileRoot(children: children, readStartedAt: Date())
+        XCTAssertTrue(full.changes.created.isEmpty)
+        XCTAssertEqual(receiptReads.withLock { $0 }, 0)
+
+        let pageSize = 100
+        let page = manager.persistPaginatedMetadata(target: nil, children: Array(children.prefix(pageSize)), readStartedAt: Date())
+        XCTAssertEqual(page?.count, pageSize)
+        XCTAssertEqual(receiptReads.withLock { $0 }, 0)
+    }
+
+    func testCompleteListingCreatesConflictCopyEvenWhenItContainsTheMovedOriginal() throws {
+        let db = Self.dbManager
+        var pending = SendableItemMetadata(ocId: "pending", fileName: "report.txt", account: Self.account)
+        pending.status = Status.uploadError.rawValue
+        pending.uploaded = false
+        pending.downloaded = true
+        pending.etag = "local-edit-base"
+        db.addItemMetadata(pending)
+
+        var replacement = pending
+        replacement.ocId = "replacement"
+        replacement.status = Status.normal.rawValue
+        replacement.uploaded = true
+        replacement.downloaded = false
+        var original = replacement
+        original.ocId = pending.ocId
+        original.fileName = "archived.txt"
+        var occupiedCopyName = replacement
+        occupiedCopyName.ocId = "different-copy"
+        occupiedCopyName.fileName = "report (conflicted copy).txt"
+
+        let listing = [replacement, original, occupiedCopyName]
+        let collision = try reconcileRoot(children: listing, readStartedAt: Date())
+        let copy = try XCTUnwrap(db.itemMetadata(ocId: pending.ocId))
+        XCTAssertEqual(copy.fileName, "report (conflicted copy 2).txt")
+        XCTAssertEqual(copy.status, Status.uploadConflictCopy.rawValue)
+        XCTAssertEqual(copy.etag, pending.etag)
+        XCTAssertTrue(copy.downloaded)
+        XCTAssertFalse(copy.uploaded)
+        XCTAssertEqual(db.itemMetadata(ocId: replacement.ocId)?.fileName, pending.fileName)
+        XCTAssertFalse(collision.metadatas.contains { $0.fileName == original.fileName })
+        XCTAssertEqual(collision.changes.pendingMovePredecessors[replacement.ocId], [copy.ocId])
+
+        let repeated = try reconcileRoot(children: listing, readStartedAt: Date())
+        XCTAssertEqual(db.itemMetadata(ocId: pending.ocId), copy)
+        XCTAssertFalse(repeated.metadatas.contains { $0.fileName == original.fileName })
+
+        try db.discardPendingUploadWhileModifying(copy)
+        _ = try reconcileRoot(children: listing, readStartedAt: Date())
+        let rediscovered = try XCTUnwrap(db.itemMetadata(ocId: original.ocId))
+        XCTAssertEqual(rediscovered.fileName, original.fileName)
+        XCTAssertFalse(rediscovered.deleted)
+        XCTAssertFalse(rediscovered.downloaded)
+    }
+
+    func testConflictCopyNameFitsTheLimitInUTF8Bytes() throws {
+        let name = String(repeating: "é", count: 125) + ".txt"
+        var pending = SendableItemMetadata(ocId: "pending-long-name", fileName: name, account: Self.account)
+        pending.status = Status.uploadError.rawValue
+        pending.uploaded = false
+        Self.dbManager.addItemMetadata(pending)
+
+        var replacement = pending
+        replacement.ocId = "replacement-long-name"
+        replacement.status = Status.normal.rawValue
+        replacement.uploaded = true
+        _ = try reconcileRoot(children: [replacement], readStartedAt: Date())
+
+        let copy = try XCTUnwrap(Self.dbManager.itemMetadata(ocId: pending.ocId))
+        XCTAssertTrue(copy.isPendingConflictCopy)
+        XCTAssertLessThanOrEqual(copy.fileName.utf8.count, 255)
+        XCTAssertTrue(copy.fileName.hasSuffix(" (conflicted copy).txt"))
+    }
+
+    func testConflictCopyChangesNameWhenTheMovedOriginalTakesItsDestination() throws {
+        let db = Self.dbManager
+        var pending = SendableItemMetadata(ocId: "pending", fileName: "report.txt", account: Self.account)
+        pending.status = Status.uploadError.rawValue
+        pending.uploaded = false
+        pending.downloaded = true
+        pending.etag = "local-edit-base"
+        db.addItemMetadata(pending)
+
+        var replacement = SendableItemMetadata(ocId: "replacement", fileName: pending.fileName, account: Self.account)
+        replacement.uploaded = true
+        _ = try reconcileRoot(children: [replacement], readStartedAt: Date())
+        let copy = try XCTUnwrap(db.itemMetadata(ocId: pending.ocId))
+        XCTAssertTrue(copy.isPendingConflictCopy)
+        XCTAssertEqual(copy.fileName, "report (conflicted copy).txt")
+
+        var original = replacement
+        original.ocId = pending.ocId
+        original.fileName = copy.fileName
+
+        do {
+            XCTAssertTrue(db.beginItemModification(ocId: copy.ocId))
+            defer { db.endItemModification(ocId: copy.ocId) }
+            _ = try reconcileRoot(children: [replacement, original], readStartedAt: Date())
+            XCTAssertEqual(db.itemMetadata(ocId: copy.ocId), copy)
+        }
+
+        var unconfirmed = copy
+        unconfirmed.session = UploadRecovery.conflictCopyVerification(digest: nil, ocId: nil).makeSessionIdentifier()
+        db.addItemMetadata(unconfirmed)
+        _ = try reconcileRoot(children: [replacement, original], readStartedAt: Date())
+        XCTAssertEqual(db.itemMetadata(ocId: copy.ocId), unconfirmed)
+
+        db.addItemMetadata(copy)
+        let listing = try reconcileRoot(children: [replacement, original], readStartedAt: Date())
+        let renamedCopy = try XCTUnwrap(db.itemMetadata(ocId: pending.ocId))
+        XCTAssertTrue(renamedCopy.isPendingConflictCopy)
+        XCTAssertNotEqual(renamedCopy.fileName, original.fileName)
+        XCTAssertEqual(renamedCopy.etag, pending.etag)
+        XCTAssertEqual(listing.metadatas.filter { $0.ocId == copy.ocId }.map(\.fileName), [renamedCopy.fileName])
+        XCTAssertNil(listing.changes.pendingMovePredecessors[copy.ocId])
+    }
+
+    func testListingStartedBeforeThePendingUploadCannotRenameIt() throws {
+        let db = Self.dbManager
+        let readStartedAt = Date(timeIntervalSinceReferenceDate: 1)
+        var pending = SendableItemMetadata(ocId: "pending", fileName: "report.txt", account: Self.account)
+        pending.status = Status.uploadError.rawValue
+        pending.uploaded = false
+        pending.syncTime = Date()
+        db.addItemMetadata(pending)
+        var replacement = SendableItemMetadata(ocId: "replacement", fileName: pending.fileName, account: Self.account)
+        replacement.uploaded = true
+
+        let result = try reconcileRoot(children: [replacement], readStartedAt: readStartedAt)
+
+        XCTAssertTrue(result.changes.hasDeferredRemoteChanges)
+        XCTAssertNil(db.itemMetadata(ocId: replacement.ocId))
+        XCTAssertEqual(db.itemMetadata(ocId: pending.ocId), pending)
+    }
+
+    func testPaginatedListingKeepsThePendingOwnerAtAReusedName() throws {
+        let db = Self.dbManager
+        var pending = SendableItemMetadata(ocId: "pending", fileName: "report.txt", account: Self.account)
+        pending.status = Status.uploadError.rawValue
+        pending.uploaded = false
+        pending.etag = "local-edit-base"
+        db.addItemMetadata(pending)
+        var replacement = SendableItemMetadata(ocId: "replacement", fileName: pending.fileName, account: Self.account)
+        replacement.etag = "new-server-file"
+        replacement.uploaded = true
+
+        var deferred = false
+        let listed = try XCTUnwrap(db.persistPaginatedMetadata(
+            target: nil,
+            children: [replacement],
+            noteDeferredChange: { deferred = true }
+        ))
+        XCTAssertTrue(deferred)
+        XCTAssertEqual(listed.map(\.ocId), [pending.ocId])
+        XCTAssertEqual(listed.first?.etag, pending.etag)
+        XCTAssertNil(db.itemMetadata(ocId: replacement.ocId))
+        XCTAssertEqual(db.itemMetadata(ocId: pending.ocId)?.deleted, false)
+
+        db.removeItemMetadata(ocId: pending.ocId)
+        XCTAssertEqual(db.persistPaginatedMetadata(target: nil, children: [replacement])?.map(\.ocId), [replacement.ocId])
+        XCTAssertEqual(db.itemMetadata(ocId: replacement.ocId)?.etag, replacement.etag)
     }
 
     func testListingKeepsFailedUploadMetadata() throws {
@@ -2664,6 +2889,24 @@ final class FilesDatabaseManagerTests: NextcloudFileProviderKitTestCase {
             serverUrl: Self.account.davFilesUrl,
             updatedMetadatas: [root] + children,
             keepExistingDownloadState: true
+        )
+    }
+
+    private func reconcileRoot(
+        children: [SendableItemMetadata],
+        readStartedAt: Date
+    ) throws -> (metadatas: [SendableItemMetadata], changes: ChangeSet) {
+        let root = folder(ocId: NSFileProviderItemIdentifier.rootContainer.rawValue, fileName: "/", permissions: "RGDNVCK")
+        return try Self.dbManager.reconcileDepth1Read(
+            account: Self.account.ncKitAccount,
+            serverUrl: Self.account.davFilesUrl,
+            updatedMetadatas: [root] + children,
+            keepExistingDownloadState: true,
+            preserveDeletedTarget: false,
+            recordVisit: false,
+            listedWithoutStoredRow: [],
+            storedAtListingStart: nil,
+            readStartedAt: readStartedAt
         )
     }
 

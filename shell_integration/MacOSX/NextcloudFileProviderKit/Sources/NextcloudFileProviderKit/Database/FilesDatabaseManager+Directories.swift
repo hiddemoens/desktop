@@ -4,6 +4,7 @@
 @preconcurrency import FileProvider
 import Foundation
 import GRDB
+import NextcloudKit
 
 public extension FilesDatabaseManager {
     private func fullServerPathUrl(for metadata: any ItemMetadata) -> String {
@@ -39,6 +40,30 @@ public extension FilesDatabaseManager {
                 .fetchRecords(db, logger: logger)
                 .map(\.metadata)
         } ?? []
+    }
+
+    /// The remote path of every row stored at `serverUrl` or directly below it, keyed by identifier, or `nil` when the read fails.
+    func remotePathsStored(atOrDirectlyBelow serverUrl: String) -> [String: String]? {
+        guard let slash = serverUrl.lastIndex(of: "/") else {
+            return [:]
+        }
+
+        return read("Could not read the rows stored at a path.", [.url: serverUrl]) { db in
+            var paths: [String: String] = [:]
+            let rows = try Row.fetchCursor(
+                db,
+                ItemMetadataRecord
+                    .select(ItemMetadataRecord.Columns.ocId, ItemMetadataRecord.Columns.serverUrl, ItemMetadataRecord.Columns.fileName)
+                    .filter(
+                        ItemMetadataRecord.hasServerUrl(equalTo: serverUrl, includingDescendants: false)
+                            || ItemMetadataRecord.hasLocation(serverUrl: String(serverUrl[..<slash]), fileName: String(serverUrl[serverUrl.index(after: slash)...]))
+                    )
+            )
+            while let row = try rows.next() {
+                paths[row[0]] = (row[1] as String) + "/" + (row[2] as String)
+            }
+            return paths
+        }
     }
 
     ///
@@ -140,7 +165,7 @@ public extension FilesDatabaseManager {
     /// The identifiers of every ancestor container of each given **file**, up to
     /// and including the root container.
     ///
-    /// A folder's `displayEvict` ("Remove download") visibility depends on whether
+    /// A folder's `displayEvictDescendants` ("Remove downloaded items") visibility depends on whether
     /// it holds a materialized descendant file, so when a file materializes or is
     /// evicted the framework's cached snapshot of each container on the path to
     /// the root must be refreshed (#10085). The root container is included so its
@@ -148,7 +173,7 @@ public extension FilesDatabaseManager {
     /// symmetric with pinning the whole file provider "Always keep downloaded".
     /// This returns the set to nudge; the framework signaling is the extension's
     /// job. Non-file ocIds are ignored — only a file's materialization state feeds
-    /// an ancestor's `displayEvict`.
+    /// an ancestor's `displayEvictDescendants`.
     ///
     /// The trash container is excluded: trashed items are not subject to
     /// on-demand eviction. `parentItemIdentifierFromMetadata` maps the account
@@ -189,9 +214,19 @@ public extension FilesDatabaseManager {
         } ?? nil
     }
 
-    /// Deletes all metadatas related to the info of the directory provided
+    /// Mark the directory and everything below it deleted.
+    ///
+    /// - Parameters:
+    ///   - ocId: The directory.
+    ///   - stampingSyncTime: When given, every row marked here gets this `syncTime`, so the working-set derivation finds the deletions by date. The default leaves the stamps alone.
+    ///   - expectedDirectory: For deletion inferred from a listing, the row before the network read. Require it to be unchanged and preserve pending descendants.
+    ///
+    /// - Returns: The rows as they were before, or `nil` when the deletion could not be applied.
+    ///
     func deleteDirectoryAndSubdirectoriesMetadata(
-        ocId: String
+        ocId: String,
+        stampingSyncTime: Date? = nil,
+        preservingPendingUploadsFor expectedDirectory: SendableItemMetadata? = nil
     ) -> [SendableItemMetadata]? {
         write("Failure to delete directory metadata in recursive delete.", [.item: ocId]) { db in
             guard var directoryMetadata = try directoryMetadata(ocId: ocId, in: db) else {
@@ -205,9 +240,18 @@ public extension FilesDatabaseManager {
             let directoryAccount = directoryMetadata.account
             let directoryEtag = directoryMetadata.etag
 
+            if let expectedDirectory {
+                guard directoryMetadataCopy == expectedDirectory,
+                      try !containsPendingUpload(below: directoryUrlPath, account: directoryAccount, in: db)
+                else { return nil }
+            }
+
             logger.debug("Deleting root directory metadata in recursive delete.", [.eTag: directoryEtag, .item: directoryMetadata.ocId, .url: directoryUrlPath])
 
             directoryMetadata.deleted = true
+            if let stampingSyncTime {
+                directoryMetadata.syncTime = stampingSyncTime
+            }
             try directoryMetadata.upsertRow(db)
 
             var deletedMetadatas: [SendableItemMetadata] = [directoryMetadataCopy]
@@ -232,8 +276,16 @@ public extension FilesDatabaseManager {
                     logger.info("Skipping deletion of local-origin lock file during directory delete.", [.item: result.ocId, .name: result.fileName])
                     continue
                 }
+                if result.isAtHoldingPath || result.serverUrl.contains(FilesDatabaseManager.holdingNameSeparator) {
+                    // A folder parked at a holding path, and what waits below it, belong to the placement to come.
+                    logger.info("Skipping deletion of an item waiting at a holding path.", [.item: result.ocId, .name: result.fileName])
+                    continue
+                }
                 let inactiveItemMetadata = result.metadata
                 result.deleted = true
+                if let stampingSyncTime {
+                    result.syncTime = stampingSyncTime
+                }
                 try result.upsertRow(db)
                 deletedMetadatas.append(inactiveItemMetadata)
             }
@@ -242,6 +294,58 @@ public extension FilesDatabaseManager {
 
             return deletedMetadatas
         } ?? nil
+    }
+
+    /// Soft-delete eligible children absent from a complete paginated listing.
+    ///
+    /// When a page returns a child, its database record gets a sync time at or after the listing start.
+    /// Only children with an earlier sync time can be marked deleted.
+    /// Keep a deleted directory's descendants available for a later listing that finds it at its new path.
+    /// Report existing tombstones again until change delivery acknowledges them.
+    ///
+    /// - Parameters:
+    ///   - directoryServerUrl: The directory's full remote path.
+    ///   - account: The NextcloudKit account identifier that scopes the child lookup.
+    ///   - listingStart: When the listing's first page was requested.
+    ///   - expectedDirectoryOcId: The directory ID to validate at that path. `nil` skips the identity check.
+    ///   - isCancelled: Reports whether to abandon the write because the listing was cancelled or superseded.
+    /// - Returns: The previous state of the tombstoned rows, or `nil` if the listing is stale, cancelled, or the write fails.
+    func deleteChildrenNotListed(
+        of directoryServerUrl: String,
+        account: String,
+        since listingStart: Date,
+        expectedDirectoryOcId: String? = nil,
+        isCancelled: @Sendable @escaping () -> Bool = { false }
+    ) -> [SendableItemMetadata]? {
+        write("Could not tombstone the children a paginated listing no longer returns.", [.url: directoryServerUrl], durability: .relaxed) { db in
+            guard !isCancelled() else { throw CancellationError() }
+            if let expectedDirectoryOcId {
+                try checkLiveListingDirectory(ocId: expectedDirectoryOcId, path: directoryServerUrl, in: db)
+            }
+            let missing = try ItemMetadataRecord
+                .filter(ItemMetadataRecord.Columns.ocId != NSFileProviderItemIdentifier.rootContainer.rawValue)
+                .filter(ItemMetadataRecord.hasServerUrl(equalTo: directoryServerUrl, includingDescendants: false))
+                .filter(ItemMetadataRecord.Columns.account == account)
+                .filter(ItemMetadataRecord.Columns.uploaded == true)
+                .filter(ItemMetadataRecord.Columns.isLockFileOfLocalOrigin == false)
+                .filter(ItemMetadataRecord.Columns.status == Status.normal.rawValue)
+                .filter(ItemMetadataRecord.syncedBefore(listingStart))
+                .fetchRecords(db, logger: logger)
+
+            let deletionTime = Date()
+            var deleted: [SendableItemMetadata] = []
+
+            for var row in missing {
+                deleted.append(row.metadata)
+                row.deleted = true
+                row.syncTime = deletionTime
+                try row.upsertRow(db)
+                logger.debug("Tombstoned a child a paginated listing did not return.", [.item: row.ocId, .name: row.fileName])
+            }
+
+            guard !isCancelled() else { throw CancellationError() }
+            return deleted
+        }
     }
 
     func renameDirectoryAndPropagateToChildren(
@@ -257,11 +361,89 @@ extension FilesDatabaseManager {
     /// The character between a parked directory's name and its identifier in its holding name, doubled when the directory was already deleted.
     static let holdingNameSeparator = "\u{1}"
 
+    /// Validate the directory identity before saving a listing or continuing a page.
+    ///
+    /// The account root is synthetic. For every other directory, the stored row must still match
+    /// the account and path. A read that verified the directory on the server can supply its start
+    /// time to accept a tombstone from before that read.
+    ///
+    /// - Parameter readStartedAt: Pass the start time only if the server confirmed the directory in this read. `nil` requires a live row.
+    func checkLiveListingDirectory(
+        ocId: String,
+        path: String,
+        allowingTombstoneAtReadStart readStartedAt: Date? = nil,
+        in db: Database
+    ) throws {
+        guard ocId != NSFileProviderItemIdentifier.rootContainer.rawValue else { return }
+        guard let directory = try directoryMetadata(ocId: ocId, in: db),
+              !directory.deleted || readStartedAt.map({ directory.syncTime <= $0 }) == true,
+              directory.account == account.ncKitAccount,
+              directory.hasSameRemotePath(as: path)
+        else { throw NKError.staleRemoteRead }
+    }
+
+    /// Read the next batch of local conflict copies for File Provider's paginated folder listing.
+    /// Report them before the DAV entries so a server item can take a conflict copy's old name.
+    ///
+    /// A live copy updated since the listing started can invalidate an earlier page that already
+    /// returned that ID. Check for those updates even when the caller asks for zero rows.
+    ///
+    /// - Parameter lastCopyOcId: The last copy's `ocId` on the previous page. Sort by `ocId` so
+    ///   the next page starts after that copy. Use an empty string for the first page.
+    func pendingConflictCopiesForEnumeration(
+        of ocId: String,
+        at path: String,
+        after lastCopyOcId: String,
+        listingStartedAt: Date,
+        limit: Int
+    ) throws -> [SendableItemMetadata] {
+        try writer.read { db in
+            try checkLiveListingDirectory(ocId: ocId, path: path, in: db)
+            let columns = ItemMetadataRecord.Columns.self
+            let paths = account.davResponseForms(of: path).map(\.precomposedStringWithCanonicalMapping)
+            let copies = ItemMetadataRecord.filter(
+                columns.account == account.ncKitAccount
+                    && paths.contains(columns.normalizedServerUrl)
+                    && columns.status == Status.uploadConflictCopy.rawValue
+                    && columns.deleted == false
+            )
+            guard try copies.filter(ItemMetadataRecord.syncedAfter(listingStartedAt)).isEmpty(db) else {
+                throw NKError.staleRemoteRead
+            }
+            return try copies
+                .filter(columns.ocId > lastCopyOcId)
+                .order(columns.ocId)
+                .limit(limit)
+                .fetchRecords(db, logger: logger)
+                .map(\.metadata)
+        }
+    }
+
     func directoryMetadata(ocId: String, in db: Database) throws -> ItemMetadataRecord? {
         try ItemMetadataRecord
             .filter(key: ocId)
             .filter(ItemMetadataRecord.Columns.directory == true)
             .fetchRecord(db, logger: logger)
+    }
+
+    /// Whether a live directory other than the deleted directory took its location, so what is below that location belongs to that directory. A file cannot hold anything, so one at the location leaves what is below to the deleted directory.
+    func isRecreated(_ deletedDirectory: any ItemMetadata, in db: Database) throws -> Bool {
+        try liveItemOccupies(serverUrl: deletedDirectory.serverUrl, fileName: deletedDirectory.fileName, otherThan: deletedDirectory.ocId, directoriesOnly: true, in: db)
+    }
+
+    /// Whether a live item with another identifier occupies the logical address, only a directory counting when `directoriesOnly`.
+    func liveItemOccupies(serverUrl: String, fileName: String, otherThan ocId: String, directoriesOnly: Bool, in db: Database) throws -> Bool {
+        var occupants = ItemMetadataRecord.filter(
+            ItemMetadataRecord.hasLocation(serverUrl: serverUrl, fileName: fileName)
+                && ItemMetadataRecord.Columns.deleted == false
+                && ItemMetadataRecord.Columns.ocId != ocId
+        )
+
+        if directoriesOnly {
+            occupants = occupants.filter(ItemMetadataRecord.Columns.directory == true)
+        }
+
+        return try occupants.limit(1).fetchCount(db) > 0
     }
 
     ///
@@ -377,6 +559,7 @@ extension FilesDatabaseManager {
             )
             childItem.updateLocation(serverUrl: movedServerUrl, fileName: childItem.fileName)
             childItem.lockToken = nil
+            childItem.syncTime = Date()
             try childItem.upsertRow(db)
             movedChildren.append(childItem.metadata)
             logger.debug(

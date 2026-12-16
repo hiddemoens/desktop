@@ -4,10 +4,48 @@
 @preconcurrency import FileProvider
 import Foundation
 import GRDB
+import os
 
 extension FilesDatabaseManager {
+    private static let itemModifications = OSAllocatedUnfairLock(initialState: [String: Set<String>]())
+
+    func beginItemModification(ocId: String) -> Bool {
+        // Check both kinds of transfer ownership while holding the download lock.
+        Self.downloadOperations.withLock { downloads in
+            guard downloads[storeIdentity]?[ocId] == nil else { return false }
+            return Self.itemModifications.withLock { modifications in
+                modifications[storeIdentity, default: []].insert(ocId).inserted
+            }
+        }
+    }
+
+    func endItemModification(ocId: String) {
+        Self.itemModifications.withLock { modifications in
+            modifications[storeIdentity]?.remove(ocId)
+            if modifications[storeIdentity]?.isEmpty == true {
+                modifications.removeValue(forKey: storeIdentity)
+            }
+        }
+    }
+
+    func hasActiveItemModification(ocId: String) -> Bool {
+        Self.itemModifications.withLock { $0[storeIdentity]?.contains(ocId) == true }
+    }
+
     private func canDownloadDeletedPackageMember(_ item: ItemMetadataRecord) -> Bool {
         item.status == Status.normal.rawValue || item.status == Status.downloadError.rawValue
+    }
+
+    /// A download can read the server's copy while a pending or failed local upload stays recorded.
+    /// In that case, require the same metadata, path, and ETag as at download start and no active modification.
+    private func downloadMetadataIsCurrent(_ item: ItemMetadataRecord, for started: ActiveDownload) -> Bool {
+        if let abandoned = started.abandonedUpload {
+            return item.metadata == abandoned
+                && item.remotePath().utf8.elementsEqual(started.remotePath.utf8)
+                && item.etag.utf8.elementsEqual(started.etag.utf8)
+                && !hasActiveItemModification(ocId: item.ocId)
+        }
+        return !item.retainsLocalUpload
     }
 
     /// Use listed server metadata for live children without undoing local deletions.
@@ -66,6 +104,7 @@ extension FilesDatabaseManager {
     ) -> SendableItemMetadata? {
         let ocId = operation.ocId
         let (metadata, supersededOperation): (SendableItemMetadata?, DownloadOperation?) = Self.downloadOperations.withLock { operations in
+            guard !hasActiveItemModification(ocId: ocId) else { return (nil, nil) }
             let metadata = write("Could not start download in database.", [.item: ocId]) { db -> SendableItemMetadata? in
                 guard var item = try itemMetadata(ocId: ocId, in: db) else { return nil }
                 if item.deleted {
@@ -74,6 +113,23 @@ extension FilesDatabaseManager {
                           operations[storeIdentity]?[ocId] == nil,
                           canDownloadDeletedPackageMember(item)
                     else { return nil }
+                }
+                if item.status == Status.uploadAwaitingReconciliation.rawValue || item.isPendingConflictCopy {
+                    return nil
+                }
+                if item.retainsLocalUpload {
+                    // A guarded fetch can materialize server bytes while preserving the local upload state.
+                    guard !item.downloaded || !item.hasPendingUpload,
+                          etagForConditionalWrite(item.etag) != nil
+                    else {
+                        return nil
+                    }
+                    if let listedMetadata {
+                        guard item.remotePath().utf8.elementsEqual(listedMetadata.remotePath().utf8),
+                              item.etag.utf8.elementsEqual(listedMetadata.etag.utf8)
+                        else { return nil }
+                    }
+                    return item.metadata
                 }
                 if let listedMetadata {
                     // A sibling's transfer may have given another listing time to update this row.
@@ -98,7 +154,13 @@ extension FilesDatabaseManager {
             } ?? nil
             guard let metadata else { return (nil, nil) }
             let supersededOperation = operations[storeIdentity]?[ocId]?.operation
-            operations[storeIdentity, default: [:]][ocId] = (operation, metadata.etag, metadata.remotePath(), metadata.deleted)
+            operations[storeIdentity, default: [:]][ocId] = (
+                operation,
+                metadata.etag,
+                metadata.remotePath(),
+                metadata.deleted,
+                metadata.retainsLocalUpload ? metadata : nil
+            )
             return (metadata, supersededOperation)
         }
         // Cancellation resumes the old fetch, which may need the ownership lock for cleanup.
@@ -118,7 +180,8 @@ extension FilesDatabaseManager {
             }
             try writer.read { db in
                 guard let item = try itemMetadata(ocId: operation.ocId, in: db),
-                      item.deleted == started.wasDeleted
+                      item.deleted == started.wasDeleted,
+                      downloadMetadataIsCurrent(item, for: started)
                 else {
                     throw NSFileProviderError(.cannotSynchronize)
                 }
@@ -157,9 +220,14 @@ extension FilesDatabaseManager {
                         }
                         guard let listed = metadatas[download.ocId],
                               listed.account == item.account,
+                              downloadMetadataIsCurrent(item, for: started),
                               !started.wasDeleted || canDownloadDeletedPackageMember(item)
                         else {
                             throw NSFileProviderError(.cannotSynchronize)
+                        }
+                        if started.abandonedUpload != nil {
+                            // File Provider must confirm materialization before this row can block another fetch.
+                            return item.metadata
                         }
                         // A retry can start with a stale row. Use the listing when that row's
                         // version and location have stayed the same during the transfer.
@@ -204,8 +272,10 @@ extension FilesDatabaseManager {
                         guard addressAvailable else {
                             throw NSFileProviderError(.cannotSynchronize)
                         }
-                        // Rebuild the row so its indexed location keys follow the listed path.
-                        try ItemMetadataRecord(metadata).upsertRow(db)
+                        if activeDownloads[metadata.ocId]?.abandonedUpload == nil {
+                            // Rebuild the row so its indexed location keys follow the listed path.
+                            try ItemMetadataRecord(metadata).upsertRow(db)
+                        }
                     }
                     try operation.cancellation.checkCancellation()
                     // Register before commit so reconciliation protects these rows until File Provider confirms them.
@@ -271,12 +341,23 @@ extension FilesDatabaseManager {
                         guard !downloaded else { throw NSFileProviderError(.cannotSynchronize) }
                         return item.metadata
                     }
+                    guard downloadMetadataIsCurrent(item, for: started) else {
+                        throw NSFileProviderError(.cannotSynchronize)
+                    }
                     // A listing can report a newer version while we download, leaving the bytes stale.
                     // A move can leave the fetch with the old parent identifier even if the ETag matches.
                     if downloaded,
                        item.etag != started.etag || !item.hasSameRemotePath(as: started.remotePath)
                     {
                         throw NSFileProviderError(.cannotSynchronize)
+                    }
+                    if started.abandonedUpload != nil {
+                        if downloaded {
+                            // A restart before the system receives the contents must leave the fetch retryable.
+                            try operation.cancellation.checkCancellation()
+                            pendingMaterializations.recordDownloaded(NSFileProviderItemIdentifier(ocId))
+                        }
+                        return item.metadata
                     }
                     item.status = statusValue
                     item.downloaded = downloaded

@@ -9,6 +9,7 @@
 #import <FileProvider/FileProvider.h>
 
 #include <QDir>
+#include <QFileInfo>
 #include <QHash>
 #include <QLatin1StringView>
 #include <QList>
@@ -28,7 +29,8 @@
 
 static_assert(__has_feature(objc_arc), "fileproviderdomainmanager requires ARC.");
 
-namespace OCC {
+namespace OCC
+{
 
 Q_LOGGING_CATEGORY(lcMacFileProviderDomainManager, "nextcloud.gui.macfileproviderdomainmanager", QtInfoMsg)
 
@@ -68,7 +70,7 @@ public:
     void disconnect(NSFileProviderDomain *domain, const QString &message)
     {
         qCInfo(lcMacFileProviderDomainManager) << "Disconnecting domain" << domain.identifier;
-        NSFileProviderManager * const manager = [NSFileProviderManager managerForDomain:domain];
+        NSFileProviderManager *const manager = [NSFileProviderManager managerForDomain:domain];
         if (!manager) {
             return;
         }
@@ -100,59 +102,65 @@ public:
     /**
      * @brief Reconnect a specific file provider domain.
      */
-    void reconnect(NSFileProviderDomain *domain)
+    bool reconnect(NSFileProviderDomain *domain, bool enumerate = true)
     {
         qCInfo(lcMacFileProviderDomainManager) << "Attempt to reconnect domain" << domain.identifier;
         NSFileProviderManager *const manager = [NSFileProviderManager managerForDomain:domain];
         if (!manager) {
-            return;
+            return false;
         }
 
         const auto reconnected = FileProviderUtils::waitForFileProviderRequest("reconnecting domain", ^(FileProviderUtils::RequestReplyHandler reply) {
             [manager reconnectWithCompletionHandler:^(NSError *error) { reply(nil, error); }];
         });
-        if (reconnected) {
+        if (reconnected && enumerate) {
             signalEnumerator(domain);
         }
+        return reconnected;
     }
 
-    /**
-     * @brief Ask the extension of a domain to delete its stored password while it can still run.
-     *
-     * Removal goes ahead on failure because a leftover item is keyed by this domain only.
-     */
-    void deletePassword(NSFileProviderDomain *domain)
+    bool deletePassword(NSFileProviderDomain *domain, bool wipe)
     {
-        const auto domainIdentifier = QString::fromNSString(domain.identifier);
-
-        if (!FileProviderXPCUtils::deletePassword(domain, FileProvider::instance()->service()).value_or(false)) {
-            qCWarning(lcMacFileProviderDomainManager) << "Removing domain without confirmed password deletion" << domainIdentifier;
+        // Sign-out can disconnect the extension before the wipe check finishes.
+        if (wipe && domain.disconnected && !reconnect(domain, false)) {
+            return false;
         }
+        return FileProviderXPCUtils::deletePassword(domain, FileProvider::instance()->service()).value_or(false);
     }
 
     /**
      * @brief Remove a domain and its local support data after confirmed success.
      * @return The preserved-data path, empty for no data, or nullopt if removal was not confirmed.
      */
-    std::optional<QString> removeDomain(NSFileProviderDomain *domain)
+    std::optional<QString> removeDomain(NSFileProviderDomain *domain, bool wipe = false, PreservedDataHandler onPreservedData = {})
     {
         qCInfo(lcMacFileProviderDomainManager) << "Removing domain" << domain.identifier;
-        deletePassword(domain);
+        const auto passwordDeleted = deletePassword(domain, wipe);
+        if (!passwordDeleted) {
+            qCWarning(lcMacFileProviderDomainManager) << "Removing domain without confirmed password deletion" << domain.identifier;
+        }
+        const auto mode = wipe ? NSFileProviderDomainRemovalModeRemoveAll : NSFileProviderDomainRemovalModePreserveDirtyUserData;
 
         id result = nil;
         const auto removed = FileProviderUtils::waitForFileProviderRequest(
             "removing domain",
             ^(FileProviderUtils::RequestReplyHandler reply) {
                 [NSFileProviderManager removeDomain:domain
-                                               mode:NSFileProviderDomainRemovalModePreserveDirtyUserData
+                                               mode:mode
                                   completionHandler:^(NSURL *dataURL, NSError *error) {
-                                      if (!reply(dataURL, error) && !error && dataURL) {
+                                      const auto inTime = reply(dataURL, error);
+                                      if (!error && dataURL && onPreservedData) {
+                                          onPreservedData(QString::fromNSString(dataURL.path));
+                                      } else if (!inTime && !error && dataURL) {
                                           qCWarning(lcMacFileProviderDomainManager) << "Late domain removal preserved data at:" << dataURL.path;
                                       }
                                   }];
             },
             &result);
         if (!removed) {
+            if (wipe) {
+                disconnect(domain, FileProviderDomainManager::tr("Remote wipe pending"));
+            }
             return std::nullopt;
         }
 
@@ -160,7 +168,14 @@ public:
         if (preservedDataURL) {
             qCInfo(lcMacFileProviderDomainManager) << "Domain removed with preserved data at:" << preservedDataURL.path;
         }
-        removeFileProviderDomainData(domain.identifier);
+        const auto cleaned = removeFileProviderDomainData(domain.identifier);
+        if (wipe && (preservedDataURL || !passwordDeleted)) {
+            return std::nullopt;
+        }
+        if (wipe && !cleaned) {
+            qCWarning(lcMacFileProviderDomainManager) << "File Provider support data cleanup failed" << domain.identifier;
+            return std::nullopt;
+        }
         qCInfo(lcMacFileProviderDomainManager) << "Removed domain" << domain.identifier;
         return QString::fromNSString(preservedDataURL.path);
     }
@@ -168,7 +183,7 @@ public:
     void signalEnumerator(NSFileProviderDomain *domain)
     {
         qCInfo(lcMacFileProviderDomainManager) << "Signaling enumerator for domain" << domain.identifier;
-        NSFileProviderManager * const manager = [NSFileProviderManager managerForDomain:domain];
+        NSFileProviderManager *const manager = [NSFileProviderManager managerForDomain:domain];
         if (!manager) {
             return;
         }
@@ -207,6 +222,10 @@ public:
         const auto domains = getDomains();
 
         for (NSFileProviderDomain *const domain : domains) {
+            const auto state = AccountManager::instance()->accountFromFileProviderDomainIdentifier(QString::fromNSString(domain.identifier));
+            if (state && state->account()->fileProviderDomainNeedsReset()) {
+                continue;
+            }
             reconnect(domain);
         }
 
@@ -263,7 +282,7 @@ public:
         if (!success) {
             return false;
         }
-        for (NSFileProviderDomain * const domain : domains) {
+        for (NSFileProviderDomain *const domain : domains) {
             if (!removeDomain(domain).has_value()) {
                 success = false;
             }
@@ -281,8 +300,15 @@ public:
 
         const auto accountId = account->userIdAtHostWithPort();
         const auto existingDomainId = account->fileProviderDomainIdentifier();
-        const auto domainDisplayName = u"hdrive"_s;
+        const auto identifier = registerDomain(accountId, u"hdrive"_s, existingDomainId);
+        if (!identifier.isEmpty()) {
+            AccountManager::instance()->setFileProviderDomainIdentifier(accountId, identifier);
+        }
+        return identifier;
+    }
 
+    QString registerDomain(const QString &accountId, const QString &domainDisplayName, const QString &existingDomainId)
+    {
         const auto pendingDomainId = _pendingAddIdentifiers.value(accountId);
         auto discoverySucceeded = false;
         const auto domains = getDomains(&discoverySucceeded);
@@ -295,7 +321,6 @@ public:
             }
             for (NSFileProviderDomain *const domain : domains) {
                 if (identifier == QString::fromNSString(domain.identifier)) {
-                    AccountManager::instance()->setFileProviderDomainIdentifier(accountId, identifier);
                     _pendingAddIdentifiers.remove(accountId);
                     return identifier;
                 }
@@ -308,47 +333,39 @@ public:
         }
         // Keep retries on the same identifier: a timed-out add may still succeed later.
         _pendingAddIdentifiers.insert(accountId, domainId);
-        NSFileProviderDomain * const domain = [[NSFileProviderDomain alloc] initWithIdentifier:domainId.toNSString() displayName:domainDisplayName.toNSString()];
+        NSFileProviderDomain *const domain = [[NSFileProviderDomain alloc] initWithIdentifier:domainId.toNSString() displayName:domainDisplayName.toNSString()];
         domain.supportsSyncingTrash = YES;
 
         if (!addDomain(domain)) {
-            qCWarning(lcMacFileProviderDomainManager) << "Failed to add file provider domain for account"
-                                                      << accountId
-                                                      << "- not persisting domain identifier.";
+            qCWarning(lcMacFileProviderDomainManager) << "Failed to add file provider domain for account" << accountId << "- not persisting domain identifier.";
             return {};
         }
 
-        AccountManager::instance()->setFileProviderDomainIdentifier(accountId, domainId);
         _pendingAddIdentifiers.remove(accountId);
 
         return domainId;
     }
 
-    void removeFileProviderDomainData(NSString * const domainIdentifier)
+    bool removeFileProviderDomainData(NSString *const domainIdentifier)
     {
         const auto qDomainIdentifier = QString::fromNSString(domainIdentifier);
 
-        // Remove logs.
-
-        auto logDirectory = OCC::Mac::FileProviderUtils::fileProviderDomainLogDirectory(qDomainIdentifier);
-
-        if (logDirectory.exists()) {
-            qCInfo(lcMacFileProviderDomainManager) << "Removing log directory at" << logDirectory.path();
-            logDirectory.removeRecursively();
-        } else {
-            qCInfo(lcMacFileProviderDomainManager) << "Due to lack of existence, not removing log directory at" << logDirectory.path();
+        // A missing domain only has its saved identifier to locate its support directory.
+        if (qDomainIdentifier.isEmpty() || qDomainIdentifier.contains(u'/') || qDomainIdentifier == QLatin1StringView(".")
+            || qDomainIdentifier == QLatin1StringView("..")) {
+            return false;
         }
-
-        // Remove support data.
-
-        auto supportDirectory = OCC::Mac::FileProviderUtils::fileProviderDomainSupportDirectory(qDomainIdentifier);
-
+        auto supportDirectory = FileProviderUtils::fileProviderDomainSupportDirectory(qDomainIdentifier);
+        if (QFileInfo(supportDirectory.path()).isSymLink()) {
+            return false;
+        }
         if (supportDirectory.exists()) {
             qCInfo(lcMacFileProviderDomainManager) << "Removing support directory at" << supportDirectory.path();
-            supportDirectory.removeRecursively();
+            return supportDirectory.removeRecursively();
         } else {
             qCInfo(lcMacFileProviderDomainManager) << "Due to lack of existence, not removing support directory at" << supportDirectory.path();
         }
+        return true;
     }
 
 private:
@@ -357,7 +374,7 @@ private:
 
 // MARK: -
 
-FileProviderDomainManager::FileProviderDomainManager(QObject * const parent)
+FileProviderDomainManager::FileProviderDomainManager(QObject *const parent)
     : QObject(parent)
 {
     qCDebug(lcMacFileProviderDomainManager) << "Initializing...";
@@ -381,15 +398,13 @@ NSFileProviderDomain *FileProviderDomainManager::domainForAccount(const Account 
 
     const auto domains = d->getDomains();
 
-    for (NSFileProviderDomain * const domain : domains) {
+    for (NSFileProviderDomain *const domain : domains) {
         if (identifier == QString::fromNSString(domain.identifier)) {
             return domain;
         }
     }
 
-    qCWarning(lcMacFileProviderDomainManager) << "No file provider domain found for account"
-                                              << account->userIdAtHostWithPort()
-                                              << "with expected identifier"
+    qCWarning(lcMacFileProviderDomainManager) << "No file provider domain found for account" << account->userIdAtHostWithPort() << "with expected identifier"
                                               << identifier;
     return nil;
 }
@@ -403,14 +418,37 @@ void FileProviderDomainManager::start()
     // If an account is deleted from the client, accountSyncConnectionRemoved will be
     // emitted first. So we treat accountRemoved as only being relevant to client
     // shutdowns.
-    connect(AccountManager::instance(), &AccountManager::accountSyncConnectionRemoved,
-            this, &FileProviderDomainManager::removeDomainByAccount);
+    connect(AccountManager::instance(), &AccountManager::accountSyncConnectionRemoved, this, [this](const AccountState *state) {
+        if (!state->account()->remoteWipeCleanupComplete()) {
+            removeDomainByAccount(state);
+        }
+    });
 
-    connect(AccountManager::instance(), &AccountManager::accountRemoved,
-            this, [this](const AccountState * const accountState) {
+    connect(AccountManager::instance(), &AccountManager::accountRemoved, this, [this](const AccountState *const accountState) {
+        if (accountState->account()->remoteWipeCleanupComplete()) {
+            return;
+        }
         const auto trReason = tr("%1 application has been closed. Reopen to reconnect.").arg(APPLICATION_NAME);
         disconnectFileProviderDomainForAccount(accountState, trReason);
     });
+
+    // Disconnect the domain when something changes regarding authentication. Watch every account, not only the
+    // ones whose domain is added in this session, so domains that already exist at startup are covered too.
+    const auto watchAccountState = [this](const AccountState *const accountState) {
+        connect(accountState, &AccountState::stateChanged, this, [this, accountState] {
+            slotAccountStateChanged(accountState);
+        });
+        connect(accountState, &AccountState::fileProviderBindingValidated, this, [accountState] {
+            const auto account = accountState->account();
+            if (account->fileProviderDomainNeedsReset()) {
+                FileProviderSettingsController::instance()->resetVfsForAccount(account->fileProviderDomainIdentifier());
+            }
+        });
+    };
+    for (const auto &accountState : AccountManager::instance()->accounts()) {
+        watchAccountState(accountState.data());
+    }
+    connect(AccountManager::instance(), &AccountManager::accountAdded, this, watchAccountState);
 
     qCDebug(lcMacFileProviderDomainManager) << "Completed start.";
 }
@@ -459,38 +497,31 @@ std::optional<QString> FileProviderDomainManager::removeDomain(NSFileProviderDom
     return d->removeDomain(domain);
 }
 
-QString FileProviderDomainManager::addDomainForAccount(const AccountState * const accountState)
+QString FileProviderDomainManager::addDomainForAccount(const AccountState *const accountState)
 {
     if (!d) {
         return {};
     }
 
     Q_ASSERT(accountState);
-    const auto account = accountState->account();
-    Q_ASSERT(account);
+    Q_ASSERT(accountState->account());
 
-    const auto identifier = d->addFileProviderDomain(accountState);
-
-    if (identifier.isEmpty()) {
-        return {};
-    }
-
-    // Disconnect the domain when something changes regarding authentication
-    connect(accountState, &AccountState::stateChanged, this, [this, accountState] {
-        slotAccountStateChanged(accountState);
-    });
-
-    return identifier;
+    return d->addFileProviderDomain(accountState);
 }
 
-void FileProviderDomainManager::signalEnumeratorChanged(const Account * const account)
+QString FileProviderDomainManager::addReplacementDomain(const QString &previousIdentifier, const QString &displayName)
+{
+    return d->registerDomain(previousIdentifier, displayName, {});
+}
+
+void FileProviderDomainManager::signalEnumeratorChanged(const Account *const account)
 {
     if (!d) {
         return;
     }
 
     Q_ASSERT(account);
-    NSFileProviderDomain * const domain = domainForAccount(account);
+    NSFileProviderDomain *const domain = domainForAccount(account);
 
     if (!domain) {
         return;
@@ -507,14 +538,13 @@ QString FileProviderDomainManager::userVisibleUrlForDomainIdentifier(const QStri
 
     const auto domains = d->getDomains();
 
-    for (NSFileProviderDomain * const domain : domains) {
+    for (NSFileProviderDomain *const domain : domains) {
         if (domainIdentifier == QString::fromNSString(domain.identifier)) {
             return d->getUserVisibleUrlForDomain(domain);
         }
     }
 
-    qCWarning(lcMacFileProviderDomainManager) << "No file provider domain found with identifier"
-                                              << domainIdentifier;
+    qCWarning(lcMacFileProviderDomainManager) << "No file provider domain found with identifier" << domainIdentifier;
     return {};
 }
 
@@ -526,7 +556,7 @@ void FileProviderDomainManager::openFileViewerForDomainIdentifier(const QString 
         return;
     }
 
-    [[NSWorkspace sharedWorkspace] activateFileViewerSelectingURLs:@[[NSURL fileURLWithPath:url.toNSString()]]];
+    [[NSWorkspace sharedWorkspace] activateFileViewerSelectingURLs:@[ [NSURL fileURLWithPath:url.toNSString()] ]];
 }
 
 void FileProviderDomainManager::clearInsufficientQuotaErrorAndEnumerate(const QString &domainIdentifier) const
@@ -537,7 +567,7 @@ void FileProviderDomainManager::clearInsufficientQuotaErrorAndEnumerate(const QS
 
     NSFileProviderDomain *targetDomain = nil;
 
-    for (NSFileProviderDomain * const domain : d->getDomains()) {
+    for (NSFileProviderDomain *const domain : d->getDomains()) {
         if (domainIdentifier == QString::fromNSString(domain.identifier)) {
             targetDomain = domain;
             break;
@@ -545,65 +575,57 @@ void FileProviderDomainManager::clearInsufficientQuotaErrorAndEnumerate(const QS
     }
 
     if (!targetDomain) {
-        qCWarning(lcMacFileProviderDomainManager) << "No file provider domain found with identifier"
-                                                  << domainIdentifier
+        qCWarning(lcMacFileProviderDomainManager) << "No file provider domain found with identifier" << domainIdentifier
                                                   << "— cannot clear insufficient-quota error.";
         return;
     }
 
-    NSFileProviderManager * const manager = [NSFileProviderManager managerForDomain:targetDomain];
+    NSFileProviderManager *const manager = [NSFileProviderManager managerForDomain:targetDomain];
 
     if (!manager) {
-        qCWarning(lcMacFileProviderDomainManager) << "No NSFileProviderManager for domain"
-                                                  << domainIdentifier
-                                                  << "— cannot clear insufficient-quota error.";
+        qCWarning(lcMacFileProviderDomainManager) << "No NSFileProviderManager for domain" << domainIdentifier << "— cannot clear insufficient-quota error.";
         return;
     }
 
-    NSError * const insufficientQuotaError = [NSError errorWithDomain:NSFileProviderErrorDomain
-                                                                 code:NSFileProviderErrorInsufficientQuota
-                                                             userInfo:nil];
+    NSError *const insufficientQuotaError = [NSError errorWithDomain:NSFileProviderErrorDomain code:NSFileProviderErrorInsufficientQuota userInfo:nil];
 
-    qCInfo(lcMacFileProviderDomainManager) << "Clearing insufficient-quota error and signalling working-set enumerator for domain"
-                                           << domainIdentifier;
+    qCInfo(lcMacFileProviderDomainManager) << "Clearing insufficient-quota error and signalling working-set enumerator for domain" << domainIdentifier;
 
     // Per Apple's documentation for `signalErrorResolved(_:completionHandler:)`, calling it
     // tells the system that the previously-returned error no longer applies; the system may
     // then retry the failed operation. Signalling the working set enumerator afterwards
     // nudges the system to actually re-evaluate pending non-uploaded items, mirroring the
     // pattern already used for `.notAuthenticated` in `FileProviderExtension.swift`.
-    [manager signalErrorResolved:insufficientQuotaError completionHandler:^(NSError * const resolveError) {
-        if (resolveError) {
-            qCWarning(lcMacFileProviderDomainManager) << "Failed to clear insufficient-quota error for domain"
-                                                      << domainIdentifier
-                                                      << ":" << QString::fromNSString(resolveError.localizedDescription);
-        }
-        
-        [manager signalEnumeratorForContainerItemIdentifier:NSFileProviderWorkingSetContainerItemIdentifier
-                                          completionHandler:^(NSError * const enumerateError) {
-            if (enumerateError) {
-                qCWarning(lcMacFileProviderDomainManager) << "Failed to signal working-set enumerator for domain"
-                                                          << domainIdentifier
-                                                          << ":" << QString::fromNSString(enumerateError.localizedDescription);
-            }
-        }];
-    }];
+    [manager signalErrorResolved:insufficientQuotaError
+               completionHandler:^(NSError *const resolveError) {
+                   if (resolveError) {
+                       qCWarning(lcMacFileProviderDomainManager) << "Failed to clear insufficient-quota error for domain" << domainIdentifier << ":"
+                                                                 << QString::fromNSString(resolveError.localizedDescription);
+                   }
+
+                   [manager signalEnumeratorForContainerItemIdentifier:NSFileProviderWorkingSetContainerItemIdentifier
+                                                     completionHandler:^(NSError *const enumerateError) {
+                                                         if (enumerateError) {
+                                                             qCWarning(lcMacFileProviderDomainManager)
+                                                                 << "Failed to signal working-set enumerator for domain" << domainIdentifier << ":"
+                                                                 << QString::fromNSString(enumerateError.localizedDescription);
+                                                         }
+                                                     }];
+               }];
 }
 
-void FileProviderDomainManager::slotHandleFileIdsChanged(const OCC::Account * const account, const QList<qint64> &fileIds)
+void FileProviderDomainManager::slotHandleFileIdsChanged(const OCC::Account *const account, const QList<qint64> &fileIds)
 {
     if (!d || !account) {
         return;
     }
 
-    qCInfo(lcMacFileProviderDomainManager) << "Received file ID changes for account"
-                                            << account->displayName();
+    qCInfo(lcMacFileProviderDomainManager) << "Received file ID changes for account" << account->displayName();
 
-    NSFileProviderDomain * const domain = domainForAccount(account);
+    NSFileProviderDomain *const domain = domainForAccount(account);
 
     if (!domain) {
-        qCWarning(lcMacFileProviderDomainManager) << "No domain found for account"
-                                                   << account->displayName();
+        qCWarning(lcMacFileProviderDomainManager) << "No domain found for account" << account->displayName();
         return;
     }
 
@@ -615,26 +637,39 @@ void FileProviderDomainManager::slotHandleFileIdsChanged(const OCC::Account * co
         return;
     }
 
-    qCWarning(lcMacFileProviderDomainManager) << "Could not forward file ID changes to domain"
-                                               << domainIdentifier
-                                               << "refreshing without filtering.";
+    qCWarning(lcMacFileProviderDomainManager) << "Could not forward file ID changes to domain" << domainIdentifier << "refreshing without filtering.";
     d->signalEnumerator(domain);
 }
 
 std::optional<QString> FileProviderDomainManager::removeDomainByAccount(const AccountState *const accountState)
 {
-    if (!d) {
-        return {};
-    }
-
     Q_ASSERT(accountState);
     const auto account = accountState->account();
+    return account ? removeAccountDomain(account->fileProviderDomainIdentifier(), false) : std::nullopt;
+}
 
+bool FileProviderDomainManager::removeDomainByIdentifier(const QString &domainIdentifier, PreservedDataHandler onPreservedData)
+{
+    return removeAccountDomain(domainIdentifier, false, std::move(onPreservedData)).has_value();
+}
+
+bool FileProviderDomainManager::wipeDomainForAccount(const AccountState *accountState)
+{
+    Q_ASSERT(accountState);
+    const auto account = accountState->account();
     if (!account) {
-        return {};
+        return false;
     }
+    const auto result = removeAccountDomain(account->fileProviderDomainIdentifier(), true);
+    return result && result->isEmpty();
+}
 
-    if (account->fileProviderDomainIdentifier().isEmpty()) {
+std::optional<QString> FileProviderDomainManager::removeAccountDomain(const QString &domainIdentifier, bool wipe, PreservedDataHandler onPreservedData)
+{
+    if (!d) {
+        return std::nullopt;
+    }
+    if (domainIdentifier.isEmpty()) {
         return QString{};
     }
 
@@ -644,14 +679,17 @@ std::optional<QString> FileProviderDomainManager::removeDomainByAccount(const Ac
         return std::nullopt;
     }
     for (NSFileProviderDomain *const domain : domains) {
-        if (account->fileProviderDomainIdentifier() == QString::fromNSString(domain.identifier)) {
-            return d->removeDomain(domain);
+        if (domainIdentifier == QString::fromNSString(domain.identifier)) {
+            return d->removeDomain(domain, wipe, std::move(onPreservedData));
         }
+    }
+    if (wipe && !d->removeFileProviderDomainData(domainIdentifier.toNSString())) {
+        return std::nullopt;
     }
     return QString{};
 }
 
-void FileProviderDomainManager::disconnectFileProviderDomainForAccount(const AccountState * const accountState, const QString &reason)
+void FileProviderDomainManager::disconnectFileProviderDomainForAccount(const AccountState *const accountState, const QString &reason)
 {
     if (!d) {
         return;
@@ -660,7 +698,7 @@ void FileProviderDomainManager::disconnectFileProviderDomainForAccount(const Acc
     Q_ASSERT(accountState);
     const auto account = accountState->account();
     Q_ASSERT(account);
-    NSFileProviderDomain * const domain = domainForAccount(account.data());
+    NSFileProviderDomain *const domain = domainForAccount(account.data());
 
     if (!domain) {
         return;
@@ -669,7 +707,7 @@ void FileProviderDomainManager::disconnectFileProviderDomainForAccount(const Acc
     d->disconnect(domain, reason);
 }
 
-void FileProviderDomainManager::reconnectFileProviderDomainForAccount(const AccountState * const accountState)
+void FileProviderDomainManager::reconnectFileProviderDomainForAccount(const AccountState *const accountState)
 {
     if (!d) {
         return;
@@ -678,7 +716,10 @@ void FileProviderDomainManager::reconnectFileProviderDomainForAccount(const Acco
     Q_ASSERT(accountState);
     const auto account = accountState->account();
     Q_ASSERT(account);
-    NSFileProviderDomain * const domain = domainForAccount(account.data());
+    if (account->fileProviderDomainNeedsReset()) {
+        return;
+    }
+    NSFileProviderDomain *const domain = domainForAccount(account.data());
 
     if (!domain) {
         return;
@@ -687,7 +728,7 @@ void FileProviderDomainManager::reconnectFileProviderDomainForAccount(const Acco
     d->reconnect(domain);
 }
 
-void FileProviderDomainManager::slotAccountStateChanged(const AccountState * const accountState)
+void FileProviderDomainManager::slotAccountStateChanged(const AccountState *const accountState)
 {
     if (!d) {
         return;
@@ -696,11 +737,10 @@ void FileProviderDomainManager::slotAccountStateChanged(const AccountState * con
     Q_ASSERT(accountState);
     const auto state = accountState->state();
 
-    qCDebug(lcMacFileProviderDomainManager) << "Account state changed for account:"
-                                            << accountState->account()->displayName()
+    qCDebug(lcMacFileProviderDomainManager) << "Account state changed for account:" << accountState->account()->displayName()
                                             << "changing connection status of file provider domain.";
 
-    switch(state) {
+    switch (state) {
     case AccountState::Disconnected:
     case AccountState::ConfigurationError:
     case AccountState::NetworkError:
@@ -711,8 +751,7 @@ void FileProviderDomainManager::slotAccountStateChanged(const AccountState * con
     case AccountState::SignedOut:
     case AccountState::AskingCredentials:
     case AccountState::RedirectDetected:
-    case AccountState::NeedToSignTermsOfService:
-    {
+    case AccountState::NeedToSignTermsOfService: {
         // Disconnect File Provider domain while unauthenticated
         const auto trReason = tr("This account is not authenticated. Please check your account state in the %1 application.").arg(APPLICATION_NAME);
         disconnectFileProviderDomainForAccount(accountState, trReason);

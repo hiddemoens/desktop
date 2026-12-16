@@ -15,7 +15,7 @@ extension Item {
     ) async -> (Item, Error?) {
         let logger = FileProviderLogger(category: "Item", log: log)
 
-        let deleteError = await modifiedItem.delete(trashing: true, domain: domain, dbManager: dbManager)
+        let deleteError = await modifiedItem.deleteWhileModifying(trashing: true, domain: domain, dbManager: dbManager)
 
         guard deleteError == nil else {
             logger.error("Error attempting to move item into trash.", [.name: modifiedItem.filename, .error: deleteError])
@@ -80,6 +80,15 @@ extension Item {
 
         var postDeleteMetadata = targetItemNKTrash.toItemMetadata(account: account)
         postDeleteMetadata.ocId = modifiedItem.itemIdentifier.rawValue
+
+        if postDeleteMetadata.directory {
+            _ = dbManager.renameDirectoryAndPropagateToChildren(
+                ocId: postDeleteMetadata.ocId,
+                newServerUrl: postDeleteMetadata.serverUrl,
+                newFileName: postDeleteMetadata.fileName
+            )
+        }
+
         dbManager.addItemMetadata(postDeleteMetadata)
 
         let postDeleteItem = await Item(
@@ -113,8 +122,8 @@ extension Item {
             }
         )
 
-        guard error == .success else {
-            logger.error("Received error or files from post-trashing child items remote scan.", [.error: error])
+        guard childError == .success else {
+            logger.error("Received error or files from post-trashing child items remote scan.", [.error: childError])
             return (postDeleteItem, childError.fileProviderError)
         }
 

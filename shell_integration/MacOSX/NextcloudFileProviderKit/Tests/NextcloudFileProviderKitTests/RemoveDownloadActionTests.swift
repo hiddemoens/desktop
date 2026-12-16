@@ -25,22 +25,22 @@ struct RemoveDownloadActionTests {
             "isDownloaded": downloaded,
             "isUploaded": uploaded,
             "contentType": ["identifier": type.identifier],
-            "userInfo": ["displayEvict": false, "displayAllowAutoEvicting": pinned]
+            "userInfo": ["displayAllowAutoEvicting": pinned]
         ]
     }
 
-    @Test func downloadedFileCanBeEvictedWhenProviderFlagIsStale() throws {
+    @Test func downloadedFilesCanBeEvicted() throws {
         let predicate = try activationRule()
         #expect(predicate.evaluate(with: ["fileproviderItems": [file()]]))
         #expect(predicate.evaluate(with: ["fileproviderItems": [file(), file()]]))
     }
 
-    @Test func selectionMustContainOnlyEvictableFiles() throws {
+    @Test func selectionNeedsAtLeastOneEvictableFile() throws {
         let predicate = try activationRule()
         #expect(!predicate.evaluate(with: ["fileproviderItems": []]))
         for ineligible in [file(downloaded: false), file(uploaded: false), file(pinned: true), file(type: .folder), file(type: .directory), file(type: .bundle)] {
             #expect(!predicate.evaluate(with: ["fileproviderItems": [ineligible]]))
-            #expect(!predicate.evaluate(with: ["fileproviderItems": [file(), ineligible]]))
+            #expect(predicate.evaluate(with: ["fileproviderItems": [file(), ineligible]]))
         }
     }
 }

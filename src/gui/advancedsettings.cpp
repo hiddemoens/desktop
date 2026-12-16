@@ -31,21 +31,21 @@
 
 #include <KZip>
 
+#include <QAbstractButton>
+#include <QDebug>
 #include <QDir>
 #include <QDirIterator>
-#include <QAbstractButton>
-#include <QCoreApplication>
-#include <QDebug>
 #include <QFile>
 #include <QFileDialog>
 #include <QFileInfo>
-#include <QLoggingCategory>
 #include <QLabel>
+#include <QLoggingCategory>
 #include <QMessageBox>
 #include <QOperatingSystemVersion>
 #include <QScopedValueRollback>
 #include <QSpinBox>
 #include <QStandardPaths>
+#include <QStringList>
 #include <QStyle>
 #include <QVector>
 
@@ -70,11 +70,12 @@ ZipEntry fileInfoToZipEntry(const QFileInfo &info)
     };
 }
 
-ZipEntry fileInfoToLogZipEntry(const QFileInfo &info)
+void appendLogDirectory(QVector<ZipEntry> &list, const QString &path, const QString &archivePrefix, const QStringList &nameFilters = {})
 {
-    auto entry = fileInfoToZipEntry(info);
-    entry.zipFilename.prepend(QStringLiteral("logs/"));
-    return entry;
+    const auto files = QDir(path).entryInfoList(nameFilters, QDir::Files);
+    for (const auto &file : files) {
+        list.append({file.absoluteFilePath(), archivePrefix + file.fileName()});
+    }
 }
 
 QVector<ZipEntry> syncFolderToDatabaseZipEntry(OCC::Folder *f)
@@ -105,15 +106,17 @@ QVector<ZipEntry> createDebugArchiveFileList()
     list.append(fileInfoToZipEntry(QFileInfo(cfg.configFile())));
 
     const auto logger = OCC::Logger::instance();
+    const auto logDir = logger->logDir();
 
-    if (!logger->logDir().isEmpty()) {
-        QDir dir(logger->logDir());
-        const auto infoList = dir.entryInfoList(QDir::Files);
-        std::transform(std::cbegin(infoList), std::cend(infoList),
-                       std::back_inserter(list),
-                       fileInfoToLogZipEntry);
+    if (!logDir.isEmpty()) {
+        appendLogDirectory(list, logDir, u"logs/"_s);
     } else if (!logger->logFile().isEmpty()) {
         list.append(fileInfoToZipEntry(QFileInfo(logger->logFile())));
+    }
+
+    const auto temporaryLogDir = logger->lastTemporaryLogDir();
+    if (!temporaryLogDir.isEmpty() && (logDir.isEmpty() || QDir(temporaryLogDir) != QDir(logDir))) {
+        appendLogDirectory(list, temporaryLogDir, u"temporary-logs/"_s, {u"*_nextcloud.log.*"_s, u"*_permanent_delete.log.*"_s});
     }
 
     const auto folders = OCC::FolderMan::instance()->map().values();
@@ -180,10 +183,12 @@ bool createDebugArchive(const QString &filename)
     }
 #endif
 
-    const auto clientParameters = QCoreApplication::arguments().join(' ').toUtf8();
-    zip.prepareWriting("_client_parameters.txt", {}, {}, clientParameters.size());
-    zip.writeData(clientParameters, clientParameters.size());
-    zip.finishWriting(clientParameters.size());
+    if (const auto *application = qobject_cast<OCC::Application *>(qApp)) {
+        const auto parameters = application->diagnosticCommandLineOptions().join(u' ').toUtf8();
+        if (!zip.writeFile(u"_client_parameters.txt"_s, parameters)) {
+            qCWarning(lcAdvancedSettings) << "Failed to write command-line options to debug archive.";
+        }
+    }
 
     const auto buildInfo = QString(OCC::Theme::instance()->aboutInfo() + "\n\n" + OCC::Theme::instance()->aboutDetails()).toUtf8();
     zip.prepareWriting("_client_buildinfo.txt", {}, {}, buildInfo.size());
@@ -410,9 +415,7 @@ void AdvancedSettings::slotShowInExplorerNavigationPane(bool checked)
 void AdvancedSettings::slotIgnoreFilesEditor()
 {
     if (_ignoreEditor.isNull()) {
-        _ignoreEditor = new IgnoreListEditor(this);
-        _ignoreEditor->setAttribute(Qt::WA_DeleteOnClose, true);
-        _ignoreEditor->open();
+        _ignoreEditor = IgnoreListEditor::openEditor(this);
     } else {
         ownCloudGui::raiseDialog(_ignoreEditor);
     }

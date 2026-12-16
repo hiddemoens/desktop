@@ -25,7 +25,6 @@
 #include "filedetails/sharemodel.h"
 #include "filedetails/sortedsharemodel.h"
 #include "folderman.h"
-#include "tray/usermodel.h"
 #include "governance/applygovernancelabel.h"
 #include "governance/deletegovernancelabel.h"
 #include "governance/getavailablegovernancelabels.h"
@@ -45,6 +44,8 @@
 #include "theme.h"
 #include "tray/trayaccountappsmodel.h"
 #include "tray/trayactivationpolicy.h"
+#include "tray/usermodel.h"
+#include "windowshortcutfilter.h"
 #include "wizard/accountwizardcontroller.h"
 
 #include "filesystem.h"
@@ -119,13 +120,19 @@ ownCloudGui::ownCloudGui(Application *parent)
     connect(_tray.data(), &Systray::openSettings,
         this, &ownCloudGui::slotShowSettings);
 
+    auto *const windowShortcutFilter = new WindowShortcutFilter(this);
+    connect(windowShortcutFilter, &WindowShortcutFilter::settingsRequested, this, &ownCloudGui::slotShowSettings);
+    qApp->installEventFilter(windowShortcutFilter);
+
 #ifdef Q_OS_MACOS
     connect(_tray.data(), &Systray::openSettingsForSandboxReapproval,
         this, &ownCloudGui::slotShowSettingsForSandboxReapproval);
 #endif
 
-    connect(_tray.data(), &Systray::shutdown,
-        this, &QCoreApplication::quit);
+    connect(_tray.data(), &Systray::shutdown, this, [] {
+        qCInfo(lcOwnCloudGui) << "Quitting because the user chose to quit from the tray menu";
+        QCoreApplication::quit();
+    });
 
     ProgressDispatcher *pd = ProgressDispatcher::instance();
     connect(pd, &ProgressDispatcher::progressInfo, this,
@@ -248,6 +255,8 @@ void ownCloudGui::slotTrayClicked(QSystemTrayIcon::ActivationReason reason)
     const auto currentUser = UserModel::instance()->currentUser();
     if (reason == QSystemTrayIcon::DoubleClick && currentUser && currentUser->hasLocalFolder()) {
         currentUser->openLocalFolder();
+    } else if (reason == QSystemTrayIcon::MiddleClick && !AccountManager::instance()->accounts().isEmpty()) {
+        _tray->toggleActivitiesWindow();
     } else if (TrayActivationPolicy::opensPrimaryPopup(reason)) {
 #ifdef Q_OS_MACOS
         // Focus loss can hide the popup before Qt emits the icon activation.

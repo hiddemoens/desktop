@@ -2,19 +2,21 @@
 # SPDX-FileCopyrightText: 2025 Iva Horn
 # SPDX-License-Identifier: LGPL-3.0-or-later
 
-name: NextcloudFileProviderKit
+name: Nextcloud File Provider Kit
 
 on:
   push:
     branches: [ "master" ]
     paths:
       - "shell_integration/MacOSX/NextcloudFileProviderKit/**"
+      - "shell_integration/MacOSX/NextcloudIntegration/FileProviderExt/Info.plist"
       - ".github/workflows/nextcloudfileproviderkit.yml"
   pull_request:
     branches: [ "master" ]
     types: [opened, reopened, synchronize, ready_for_review, closed]
     paths:
       - "shell_integration/MacOSX/NextcloudFileProviderKit/**"
+      - "shell_integration/MacOSX/NextcloudIntegration/FileProviderExt/Info.plist"
       - ".github/workflows/nextcloudfileproviderkit.yml"
 
 concurrency:
@@ -24,7 +26,7 @@ concurrency:
 jobs:
   Lint:
     if: ${{ github.event_name != 'pull_request' || (github.event.action != 'closed' && !github.event.pull_request.draft) }}
-    runs-on: macos-26
+    runs-on: xcode-27
 
     defaults:
       run:
@@ -38,7 +40,7 @@ jobs:
 
   Tests:
     if: ${{ github.event_name != 'pull_request' || (github.event.action != 'closed' && !github.event.pull_request.draft) }}
-    runs-on: macos-26
+    runs-on: xcode-27
     timeout-minutes: 60
 
     defaults:
