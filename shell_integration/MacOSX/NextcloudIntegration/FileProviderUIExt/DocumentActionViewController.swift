@@ -70,9 +70,6 @@ class DocumentActionViewController: FPUIActionExtensionViewController {
                 prepare(childViewController: LockViewController(itemIdentifiers, locking: true, serviceResolver: serviceResolver, log: log))
             case "com.nextcloud.desktopclient.FileProviderUIExt.UnlockFileAction":
                 prepare(childViewController: LockViewController(itemIdentifiers, locking: false, serviceResolver: serviceResolver, log: log))
-            case "com.nextcloud.desktopclient.FileProviderUIExt.EvictAction":
-                evict(itemsWithIdentifiers: itemIdentifiers, inDomain: domain);
-                extensionContext.completeRequest();
             default:
                 return
         }
@@ -138,41 +135,5 @@ class DocumentActionViewController: FPUIActionExtensionViewController {
 
     private func prepareLegacySharingAction(itemIdentifiers: [NSFileProviderItemIdentifier]) {
         prepare(childViewController: ShareViewController(itemIdentifiers, serviceResolver: serviceResolver, log: log))
-    }
-
-    // MARK: - Eviction
-
-    ///
-    /// Use a file provider domain manager to evict all items identified by the given array.
-    ///
-    func evict(itemsWithIdentifiers identifiers: [NSFileProviderItemIdentifier], inDomain domain: NSFileProviderDomain) async {
-        logger?.debug("Starting eviction process…")
-
-        guard let manager = NSFileProviderManager(for: domain) else {
-            logger?.error("Could not get file provider domain manager.", [.domain: domain.identifier])
-            return;
-        }
-        do {
-            for itemIdentifier in identifiers {
-                logger?.error("Evicting item: \(itemIdentifier.rawValue)")
-                try await manager.evictItem(identifier: itemIdentifier)
-            }
-        } catch let error {
-            logger?.error("Error evicting item: \(error.localizedDescription)")
-        }
-    }
-
-    ///
-    /// Synchronous wrapper of ``evict(itemsWithIdentifiers:inDomain:)-67w8c``.
-    ///
-    func evict(itemsWithIdentifiers identifiers: [NSFileProviderItemIdentifier], inDomain domain: NSFileProviderDomain) {
-        let semaphore = DispatchSemaphore(value: 0)
-
-        Task {
-            await evict(itemsWithIdentifiers: identifiers, inDomain: domain)
-            semaphore.signal()
-        }
-
-        semaphore.wait()
     }
 }
