@@ -1900,6 +1900,75 @@ final class ItemCreateTests: NextcloudFileProviderKitTestCase {
         XCTAssertTrue(dbItem.uploaded)
     }
 
+    func testCreateInTrashKeepsLocalContentsAndSameNamedRemoteFile() async throws {
+        let filename = "photo.png"
+        let remoteContents = Data("server photo".utf8)
+        let remotePhoto = MockRemoteItem(
+            identifier: "server-photo", name: filename, remotePath: Self.account.davFilesUrl + "/" + filename,
+            data: remoteContents, account: Self.account.ncKitAccount, username: Self.account.username,
+            userId: Self.account.id, serverUrl: Self.account.serverUrl
+        )
+        remotePhoto.parent = rootItem
+        rootItem.children = [remotePhoto]
+        let remoteInterface = MockRemoteInterface(account: Self.account, rootItem: rootItem)
+        let metadata = SendableItemMetadata(ocId: "local-photo", fileName: filename, account: Self.account)
+        let itemTemplate = Item(
+            metadata: metadata, parentItemIdentifier: .trashContainer, account: Self.account,
+            remoteInterface: remoteInterface, dbManager: Self.dbManager
+        )
+        let localContents = Data("local original".utf8)
+        let localFile = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try localContents.write(to: localFile)
+        defer { try? FileManager.default.removeItem(at: localFile) }
+
+        let (createdItem, error) = await Item.create(
+            basedOn: itemTemplate, contents: localFile, account: Self.account,
+            remoteInterface: remoteInterface, progress: Progress(), dbManager: Self.dbManager,
+            log: FileProviderLogMock()
+        )
+
+        XCTAssertEqual((error as? NSFileProviderError)?.code, .excludedFromSync)
+        XCTAssertNil(createdItem)
+        XCTAssertEqual(try Data(contentsOf: localFile), localContents)
+        XCTAssertEqual(rootItem.children.map(\.identifier), [remotePhoto.identifier])
+        XCTAssertEqual(remotePhoto.data, remoteContents)
+    }
+
+    func testExcludedTrashCreateCanBeRemovedFromFileProvider() async throws {
+        let suiteName = "com.nextcloud.ItemCreateTests.\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suiteName))
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+        let domain = NSFileProviderDomain(identifier: NSFileProviderDomainIdentifier(UUID().uuidString), displayName: "Test")
+        let fileProvider = FileProviderExtension(domain: domain, ncKit: .shared, globalDefaults: defaults)
+        defer { fileProvider.invalidate() }
+        let log = FileProviderLogMock()
+        let app = SyncStatusCapturingAppProxy()
+        fileProvider.ncAccount = Self.account
+        fileProvider.ignoredFiles = IgnoredFilesMatcher(ignoreList: [], log: log)
+        fileProvider.dbManager = Self.dbManager
+        fileProvider.app = app
+        var metadata = SendableItemMetadata(ocId: "local-folder", fileName: "photos", account: Self.account)
+        metadata.directory = true
+        let item = Item(
+            metadata: metadata, parentItemIdentifier: .trashContainer, account: Self.account,
+            remoteInterface: MockRemoteInterface(account: Self.account, rootItem: rootItem), dbManager: Self.dbManager
+        )
+        let createError = await withCheckedContinuation { continuation in
+            _ = fileProvider.createItem(basedOn: item, fields: [], contents: nil, request: NSFileProviderRequest()) { _, _, _, error in
+                continuation.resume(returning: error)
+            }
+        }
+        let deleteError = await withCheckedContinuation { continuation in
+            _ = fileProvider.deleteItem(identifier: item.itemIdentifier, baseVersion: item.itemVersion, request: NSFileProviderRequest()) { error in
+                continuation.resume(returning: error)
+            }
+        }
+
+        XCTAssertEqual((createError as? NSFileProviderError)?.code, .excludedFromSync)
+        XCTAssertNil(deleteError)
+        XCTAssertEqual(app.reportedSyncStatuses, ["SYNC_STARTED", "SYNC_FINISHED", "SYNC_STARTED", "SYNC_FINISHED"])
+    }
+
     func testCreateDoesNotPropagateIgnoredFile() async {
         let ignoredMatcher = IgnoredFilesMatcher(ignoreList: ["*.tmp", "/build/"], log: FileProviderLogMock())
         let remoteInterface = MockRemoteInterface(account: Self.account, rootItem: rootItem)

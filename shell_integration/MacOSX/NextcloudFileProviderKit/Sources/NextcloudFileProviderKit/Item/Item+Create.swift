@@ -353,6 +353,14 @@ public extension Item {
         }
 
         let parentItemIdentifier = itemTemplate.parentItemIdentifier
+        if parentItemIdentifier == .trashContainer {
+            guard dbManager.markItemAsExcludedFromSync(ocId: tempId) else {
+                return (nil, NSFileProviderError(.cannotSynchronize))
+            }
+            logger.info("Keeping an item created in Trash on disk.", [.item: tempId, .name: itemTemplate.filename])
+            return (nil, NSFileProviderError(.excludedFromSync))
+        }
+
         let parentItemMetadata: SendableItemMetadata?
         var parentItemRemotePath: String
         var parentItemRelativePath: String

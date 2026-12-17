@@ -627,6 +627,19 @@ import OSLog
                     log: log
                 )
             } catch {
+                // An excluded local create can be followed by a deletion for an item we never stored.
+                let ocId = identifier.rawValue
+                if (error as? NSFileProviderError)?.code == .noSuchItem,
+                   let metadata = dbManager.itemMetadatas(ocIds: [ocId]),
+                   metadata[ocId]?.deleted ?? true
+                {
+                    let cleanupError = dbManager.removeExcludedFromSyncMarker(ocId: ocId) ? nil : NSFileProviderError(.cannotSynchronize)
+                    completeSyncAction(actionId, error: cleanupError)
+                    progress.completedUnitCount = 1
+                    completionHandler(cleanupError)
+                    return
+                }
+
                 logger.error("Could not resolve the item for deletion.", [.item: identifier, .error: error])
                 insertErrorAction(actionId)
                 completionHandler(error)
