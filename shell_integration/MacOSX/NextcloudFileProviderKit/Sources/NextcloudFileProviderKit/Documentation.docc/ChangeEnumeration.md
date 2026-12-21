@@ -113,7 +113,9 @@ changed after the anchor which carries a mark older than its revision is
 reported too, wherever it is: once the anchor passed its parent's stamp,
 nothing else reaches a row outside the materialised set. Deletions are
 reported whether the row was marked or not. A listing which changed nothing
-the framework sees carries the mark along with the rewrite.
+the framework sees carries the mark along with the rewrite, and so does the
+move of a directory for every row below it, which keeps its parent and name,
+unless the move clears the row's lock token.
 The root container row is never reported, the framework synthesises that item.
 
 Right before a batch is handed over, a buffered snapshot is left out when its
@@ -127,6 +129,11 @@ out when its row is live again.
 A write which changes state the framework must learn about through
 enumeration therefore stamps a `syncTime` after the anchor, as the lock state
 does, or is followed by a hand-over which marks the row.
+
+An anchor dated later than the current time was handed out before the clock
+was set back. The rows written since carry earlier stamps, and so do the rows
+whose stamps from the future the database set back to the current time, so
+the derivation then considers every row.
 
 ## Working-set scan
 
@@ -228,7 +235,19 @@ decides, so an item which moved meanwhile keeps its local state, such as
 its pin, when that pass finds it at its new place. Once the
 last batch of the pass is acknowledged, the extension signals the working
 set itself after a delay (5 seconds), so the folder enumerations the
-framework queued meanwhile get their turn first. The request and the record
+framework queued meanwhile get their turn first. It does so only while the
+passes which stopped early in a row have not listed between them every
+directory the scan descends into, each since its last change, or an item
+found missing waits for a later pass to decide it, and for at most 10 passes
+in a row; a pass which asks for no further pass starts that count anew. A
+directory counts as changed when its parent's listing reports another state
+than the one it was listed in. Directories on an external storage and the
+ones above them are listed on every pass, so when they cannot all be listed
+within the budget, every pass stops early, and the passes go idle once each
+of them was listed. The server notices a change made to an external storage
+outside Nextcloud only when it reads the directory, so once the passes went
+idle, such a change waits until a pass started by a later signal from the
+app lists that directory. The request and the record
 are kept with the domain's database manager, so an enumerator which
 replaces another, as the framework may do between batches, goes on where
 that one stopped. They live in memory: after a restart of the extension the

@@ -118,10 +118,27 @@ public final class FilesDatabaseManager: Sendable {
     /// See ``WorkingSetScanProgress``.
     let workingSetScanProgress = WorkingSetScanProgress()
 
+    /// Where the system announces that its clock was set.
+    private let notificationCenter: NotificationCenter
+
+    /// Written once at the end of `init`, before the manager is shared, and read only by `deinit`.
+    private nonisolated(unsafe) var clockChangeObserver: (any NSObjectProtocol)?
+
+    private let syncTimeCorrectionLock = OSAllocatedUnfairLock(initialState: UUID())
+
+    ///
+    /// Identifies the latest run of ``clampFutureSyncTimes()``, which replaces it on every run: when the database opens and whenever the system clock is set.
+    ///
+    /// A listing which records it at its start and finds another one in effect later may hold children whose stamps now predate that start. A value recorded by another manager, including one in another process, never matches. Stamps which another manager of the same database file sets back leave this value unchanged.
+    ///
+    var syncTimeCorrection: UUID {
+        syncTimeCorrectionLock.withLock { $0 }
+    }
+
     ///
     /// Open the domain's database, creating, importing or migrating it as needed.
     ///
-    /// A database left behind by a newer build is set up from scratch (see ``StoreVersionGuard``); a Realm database left behind by an older build is imported (see ``RealmStoreImporter``).
+    /// A database left behind by a newer build is set up from scratch (see ``StoreVersionGuard``); a Realm database left behind by an older build is imported (see ``RealmStoreImporter``). Item sync times from the future are set to the current time when the database opens and whenever the system clock is set.
     ///
     /// - Parameters:
     ///     - account: The Nextcloud account for which the database is being created.
@@ -129,11 +146,13 @@ public final class FilesDatabaseManager: Sendable {
     ///     - fileProviderDomainIdentifier: The domain whose data this database holds; also names the file.
     ///     - log: The log to write to.
     ///     - defaults: Where the domain's settings, including the last seen store version, are kept.
+    ///     - notificationCenter: Where the system announces that its clock was set.
     ///
     /// - Throws: ``OpenError`` when no usable database can be opened. The caller must not set the domain up with a substitute, because nothing written to one would survive, and the next attempt may well succeed.
     ///
-    public init(account: Account, databaseDirectory customDatabaseDirectory: URL? = nil, fileProviderDomainIdentifier: NSFileProviderDomainIdentifier, log: any FileProviderLogging, defaults: UserDefaults = .standard) throws {
+    public init(account: Account, databaseDirectory customDatabaseDirectory: URL? = nil, fileProviderDomainIdentifier: NSFileProviderDomainIdentifier, log: any FileProviderLogging, defaults: UserDefaults = .standard, notificationCenter: NotificationCenter = .default) throws {
         self.account = account
+        self.notificationCenter = notificationCenter
         logger = FileProviderLogger(category: "FilesDatabaseManager", log: log)
 
         let defaultDatabaseDirectory = FileManager.default.fileProviderDomainSupportDirectory(for: fileProviderDomainIdentifier)
@@ -175,6 +194,37 @@ public final class FilesDatabaseManager: Sendable {
         domainDefaults.latestSeenDatabaseVersion = StoreVersion.current
 
         repairPersistedLogicalAddresses()
+        clampFutureSyncTimes()
+
+        clockChangeObserver = notificationCenter.addObserver(forName: .NSSystemClockDidChange, object: nil, queue: nil) { [weak self] _ in
+            self?.clampFutureSyncTimes()
+        }
+    }
+
+    deinit {
+        if let clockChangeObserver {
+            notificationCenter.removeObserver(clockChangeObserver)
+        }
+    }
+
+    ///
+    /// Set every `syncTime` later than now to now.
+    ///
+    /// Stamps come from the system clock and a write never lowers one. After the clock was set back, a row stamped while it was ahead looks written after every server read until the clock catches up, so each listing in which the server changed that row is discarded as stale. Each row set here is a new revision, so the system may be told about it once more. A new ``syncTimeCorrection`` tells the listings in progress that the stamps of the children they returned may now predate their start.
+    ///
+    private func clampFutureSyncTimes() {
+        // Replaced first, so a write which finds the previous one ran before any stamp was set back.
+        syncTimeCorrectionLock.withLock { $0 = UUID() }
+        let now = Date()
+        let clamped = write("Could not set item sync times from the future to the current time.", durability: .relaxed) { db in
+            try ItemMetadataRecord
+                .filter(ItemMetadataRecord.syncedAfter(now))
+                .updateAll(db, ItemMetadataRecord.Columns.syncTime.set(to: now.timeIntervalSinceReferenceDate))
+        }
+
+        if let clamped, clamped > 0 {
+            logger.info("Set item sync times from the future to the current time.", [.name: "\(clamped) item(s)", .syncTime: now])
+        }
     }
 
     // MARK: - Opening
@@ -1008,40 +1058,6 @@ public final class FilesDatabaseManager: Sendable {
         )
     }
 
-    /// ONLY HANDLES UPDATES FOR IMMEDIATE CHILDREN
-    /// (in case of directory renames/moves, the changes are recursed down)
-    ///
-    /// Everything, including the renames of moved directories, happens in one transaction. The rows are server-derived, so the write is relaxed.
-    ///
-    /// - Parameter storedAtListingStart: When the listing was requested, and the remote path of every row then stored at the path read or directly below it, keyed by identifier. A listing which would move such a row that another write moved away since then writes nothing and returns `nil`, because it may be older than that write.
-    func depth1ReadUpdateItemMetadatas(
-        account: String,
-        serverUrl: String,
-        updatedMetadatas: [SendableItemMetadata],
-        keepExistingDownloadState: Bool,
-        preserveDeletedTarget: Bool = false,
-        recordVisit: Bool = true,
-        listedWithoutStoredRow: Set<String> = [],
-        storedAtListingStart: (time: Date, paths: [String: String])? = nil
-    ) -> ChangeSet? {
-        do {
-            return try reconcileDepth1Read(
-                account: account,
-                serverUrl: serverUrl,
-                updatedMetadatas: updatedMetadatas,
-                keepExistingDownloadState: keepExistingDownloadState,
-                preserveDeletedTarget: preserveDeletedTarget,
-                recordVisit: recordVisit,
-                listedWithoutStoredRow: listedWithoutStoredRow,
-                storedAtListingStart: storedAtListingStart,
-                readStartedAt: nil
-            ).changes
-        } catch {
-            logger.error("Could not update any item metadatas.", [.account: account, .url: serverUrl, .error: error])
-            return nil
-        }
-    }
-
     /// Merge a complete directory listing in one transaction, protecting transfers and changes newer than the read.
     ///
     /// - Parameters:
@@ -1574,15 +1590,7 @@ public final class FilesDatabaseManager: Sendable {
             let name = Self.conflictCopyName(storedAtPath.fileName, reserving: reservedNames)
             reservedNames.insert(Self.conflictNameKey(name))
             var copy = storedAtPath
-            copy.updateLocation(serverUrl: storedAtPath.serverUrl, fileName: name)
-            copy.fileNameView = name
-            copy.name = name
-            copy.lock = false
-            copy.lockToken = nil
-            copy.session = nil
-            copy.status = Status.uploadConflictCopy.rawValue
-            copy.uploaded = false
-            copy.syncTime = Date()
+            Self.makeConflictCopy(&copy, named: name, at: Date())
             copies[storedAtPath.ocId] = copy.metadata
             if differentItem {
                 predecessors[incoming.ocId, default: []].insert(storedAtPath.ocId)
@@ -1740,43 +1748,6 @@ public final class FilesDatabaseManager: Sendable {
 
     private static func trimListingUrl(_ url: String) -> String {
         url.last == "/" ? String(url.dropLast()) : url
-    }
-
-    /// Update the transfer status. Starting an edited upload assigns a fresh attempt ID.
-    public func setStatusForItemMetadata(
-        _ metadata: SendableItemMetadata,
-        status: Status
-    ) -> SendableItemMetadata? {
-        write("Could not update status for item metadata.", [.item: metadata.ocId, .eTag: metadata.etag, .name: metadata.fileName]) { db in
-            guard var record = try itemMetadata(ocId: metadata.ocId, in: db) else {
-                logger.debug("Cannot update the status of a missing item.", [.item: metadata.ocId])
-                return nil
-            }
-            if status == .uploading {
-                if record.awaitsUploadVerification, record.status != Status.uploading.rawValue {
-                    return record.metadata
-                }
-                record.session = record.uploadRecovery?.makeSessionIdentifier() ?? UUID().uuidString
-            }
-
-            record.status = status.rawValue
-            if record.isDownload {
-                record.downloaded = false
-            } else if record.isUpload {
-                record.uploaded = false
-            }
-
-            try record.upsertRow(db)
-
-            logger.debug("Updated status for item metadata.", [
-                .item: metadata.ocId,
-                .eTag: metadata.etag,
-                .name: metadata.fileName,
-                .syncTime: metadata.syncTime
-            ])
-
-            return record.metadata
-        } ?? nil
     }
 
     /// Save the upload session before sending content. A conflict-copy retry must verify a possible prior write before trying to create the copy again.
@@ -1996,6 +1967,19 @@ public final class FilesDatabaseManager: Sendable {
         item.syncTime = date
     }
 
+    /// Make the pending edit a local conflict copy named `name`, so that its next upload creates a new server file.
+    private static func makeConflictCopy(_ item: inout ItemMetadataRecord, named name: String, at date: Date) {
+        item.updateLocation(serverUrl: item.serverUrl, fileName: name)
+        item.fileNameView = name
+        item.name = name
+        item.lock = false
+        item.lockToken = nil
+        item.session = nil
+        item.status = Status.uploadConflictCopy.rawValue
+        item.uploaded = false
+        item.syncTime = date
+    }
+
     /// Check whether the database records the receipt's server file at another path so a retry won't recreate the copy at its old path.
     func conflictCopyWasPublishedAtAnotherPath(_ pending: SendableItemMetadata) -> Bool {
         guard pending.isPendingConflictCopy,
@@ -2018,6 +2002,23 @@ public final class FilesDatabaseManager: Sendable {
                 Self.retirePendingUpload(&$0, at: Date())
             }
         }
+    }
+
+    /// Make the pending edit a conflict copy under its own name while holding the item reservation, so that its next upload creates a new server file. The row must still match `expected` and wait for a listing.
+    ///
+    /// - Returns: Whether the row became a conflict copy.
+    func keepPendingUploadAsNewFileWhileModifying(_ expected: SendableItemMetadata) -> Bool {
+        write("Could not keep the pending edit as a new file.", [.item: expected.ocId]) { db in
+            guard var item = try itemMetadata(ocId: expected.ocId, in: db),
+                  item.requiresUploadListing,
+                  item.metadata == expected
+            else { return false }
+            let name = item.fileName
+            try item.updateChanges(db) {
+                Self.makeConflictCopy(&$0, named: name, at: Date())
+            }
+            return true
+        } ?? false
     }
 
     /// Persist `metadata`, evicting any other live row at its logical address first.
@@ -2171,12 +2172,6 @@ public final class FilesDatabaseManager: Sendable {
             try ExcludedFromSyncItemRecord(ocId: ocId).upsert(db)
             return true
         } ?? false
-    }
-
-    /// Returns whether an item is awaiting the deletion callback caused by `.excludedFromSync`, or `false` when the database cannot be read.
-    /// - Parameter ocId: The file provider item identifier to look up.
-    func isItemExcludedFromSync(ocId: String) -> Bool {
-        (try? excludedFromSyncMarkerExists(ocId: ocId)) ?? false
     }
 
     /// Returns whether an item is awaiting the deletion callback caused by `.excludedFromSync`.
@@ -2627,12 +2622,13 @@ public final class FilesDatabaseManager: Sendable {
     /// A materialized row changed after `date` is reported as updated only while the system has not received its current state, that is while its `revision` is newer than the mark `markReported(_:unless:)` keeps; the direct children of every such directory are reported under the same rule. A row changed after `date` which the system holds an older state of is reported too, also outside the materialized set. Deletions are reported regardless of the mark. A write which changes state the system must learn about through enumeration therefore stamps a `syncTime` after `date`, or is followed by a hand-over which marks the row.
     ///
     /// - Parameters:
-    ///     - date: All items with a synchronization time later than this are considered.
+    ///     - date: All items with a synchronization time later than this are considered. A date later than now comes from an anchor handed out before the clock was set back; rows written since are stamped before it, so every item is considered.
     ///
     /// - Returns: Locally changed items in the working set grouped by "updated" and "deleted", or `nil` when the database could not be read.
     ///
     public func pendingWorkingSetChanges(since date: Date) -> (updated: [SendableItemMetadata], deleted: [SendableItemMetadata])? {
         logger.debug("Gathering pending working set changes...")
+        let changedAfter = date > Date() ? Date.distantPast : date
 
         return read("Could not gather pending working set changes.") { db in
             // Every materialized row changed after the anchor: the directories among them are expanded whether the system has their own state or not, because a child may be pending while its directory is not.
@@ -2642,7 +2638,7 @@ public final class FilesDatabaseManager: Sendable {
             let pendingRows = try Row.fetchCursor(
                 db,
                 ItemMetadataRecord
-                    .filter(ItemMetadataRecord.syncedAfter(date) && (ItemMetadataRecord.isMaterialised || ItemMetadataRecord.hasOutdatedReportedState))
+                    .filter(ItemMetadataRecord.syncedAfter(changedAfter) && (ItemMetadataRecord.isMaterialised || ItemMetadataRecord.hasOutdatedReportedState))
                     .select(AllColumns(), ItemMetadataRecord.hasUnreportedState.forKey(unreportedKey), ItemMetadataRecord.isMaterialised.forKey(materialisedKey))
             )
             var updatedItems: [SendableItemMetadata] = []
@@ -2685,7 +2681,7 @@ public final class FilesDatabaseManager: Sendable {
                 let children = try ItemMetadataRecord
                     .filter(
                         ItemMetadataRecord.hasServerUrl(equalTo: serverUrl, includingDescendants: false)
-                            && ItemMetadataRecord.syncedAfter(date)
+                            && ItemMetadataRecord.syncedAfter(changedAfter)
                             && (ItemMetadataRecord.Columns.deleted == true || ItemMetadataRecord.hasUnreportedState)
                     )
                     .fetchRecords(db, logger: logger)
@@ -2723,7 +2719,7 @@ public final class FilesDatabaseManager: Sendable {
                 let children = try ItemMetadataRecord
                     .filter(
                         ItemMetadataRecord.hasServerUrl(equalTo: serverUrl, includingDescendants: true)
-                            && ItemMetadataRecord.syncedAfter(date)
+                            && ItemMetadataRecord.syncedAfter(changedAfter)
                             && ItemMetadataRecord.Columns.deleted == true
                     )
                     .fetchRecords(db, logger: logger)

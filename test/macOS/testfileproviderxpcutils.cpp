@@ -3,11 +3,15 @@
  * SPDX-License-Identifier: GPL-2.0-or-later
  */
 
+#include <QAbstractButton>
+#include <QApplication>
 #include <QCoreApplication>
 #include <QElapsedTimer>
 #include <QEventLoop>
+#include <QMessageBox>
 #include <QNetworkAccessManager>
 #include <QNetworkRequest>
+#include <QPointer>
 #include <QScopeGuard>
 #include <QSettings>
 #include <QSignalSpy>
@@ -36,6 +40,7 @@
 #include "pushnotificationstestutils.h"
 #include "testfileprovideritem.h"
 
+#import <AppKit/AppKit.h>
 #import <FileProvider/FileProvider.h>
 #import <objc/runtime.h>
 
@@ -51,7 +56,13 @@ constexpr auto passwordDeletionReplyTimeout = std::chrono::seconds{1};
 constexpr auto passwordDeletionShortTimeout = std::chrono::milliseconds{50};
 constexpr auto latePasswordDeletionReplyDelay = std::chrono::milliseconds{200};
 constexpr auto setupTimeoutUpperBoundMs = 7000;
+// A failed automatic reset retries 10 times, after 1, 2, 4, 8 and 16 seconds and then every 30 seconds.
+constexpr auto resetRetries = 10;
+constexpr auto firstResetRetryDelayMs = 1000;
+constexpr auto longestResetRetryDelayMs = 30000;
+constexpr auto resetRetryDelaysMs = 181000;
 NSString *const communicationServiceName = @"com.nextcloud.desktopclient.ClientCommunicationService";
+NSString *const movedDomainIdentifier = @"moved-domain";
 
 NSArray<NSFileProviderDomain *> *discoveredDomains = nil;
 NSDictionary<NSString *, NSFileProviderManager *> *discoveredManagers = nil;
@@ -68,11 +79,13 @@ bool deferDomainAddition = false;
 bool deferDomainRemoval = false;
 void (^pendingDomainAddition)(NSError *) = nil;
 void (^pendingDomainRemoval)(NSURL *, NSError *) = nil;
+void (^domainAdded)(NSString *) = nil;
 NSMutableArray<NSString *> *addedDomainIdentifiers = nil;
 NSMutableArray<NSString *> *addedDomainDisplayNames = nil;
 NSURL *preservedDataUrl = nil;
 auto domainRemovalCount = 0;
 std::atomic<NSFileProviderDomainRemovalMode> lastRemovalMode{NSFileProviderDomainRemovalModeRemoveAll};
+QStringList revealedPaths;
 
 class OfflineNetworkAccessManager : public OCC::AccessManager
 {
@@ -238,6 +251,9 @@ bool waitForBackgroundThread(std::atomic_bool &completed)
     if (deferDomainAddition) {
         pendingDomainAddition = [completionHandler copy];
         return;
+    }
+    if (domainAdditionError == nil && domainAdded != nil) {
+        domainAdded(domain.identifier);
     }
     completionHandler(domainAdditionError);
 }
@@ -446,6 +462,21 @@ bool waitForBackgroundThread(std::atomic_bool &completed)
 
 @end
 
+@interface TestWorkspace : NSObject
+- (void)activateFileViewerSelectingURLs:(NSArray<NSURL *> *)fileURLs;
+@end
+
+@implementation TestWorkspace
+
+- (void)activateFileViewerSelectingURLs:(NSArray<NSURL *> *)fileURLs
+{
+    for (NSURL *const url in fileURLs) {
+        revealedPaths.append(QString::fromNSString(url.path));
+    }
+}
+
+@end
+
 /** Let the manager hand out a connection to a new extension, as fileproviderd does after it restarted the extension. */
 static TestClientCommunicationService *serveExtension(TestFileProviderManager *manager, NSString *domainIdentifier = @"registered-domain")
 {
@@ -463,12 +494,6 @@ static TestClientCommunicationService *serveExtension(TestFileProviderManager *m
 class TestFileProviderXPCUtils : public QObject
 {
     Q_OBJECT
-
-public:
-    static void initMain()
-    {
-        qputenv("QT_EVENT_DISPATCHER_CORE_FOUNDATION", "1");
-    }
 
 private:
     bool domainLookupMocksInstalled = false;
@@ -523,6 +548,27 @@ private:
         return OCC::Mac::FileProvider::instance()->domainManager();
     }
 
+    // Adds an account in File Provider mode whose domain needs a reset because the server moved its WebDAV root.
+    OCC::AccountState *addAccountWithMovedDavRoot()
+    {
+        installDomainLookupMocks();
+        OCC::ConfigFile().setFileProviderDomainsAppSandboxMigrationCompleted(true);
+        const auto accountState = addTestAccount(QString::fromNSString(movedDomainIdentifier));
+        const auto account = accountState->account();
+        account->setCredentials(new FileProviderTestCredentials(u"alice"_s, u"password"_s));
+        OCC::AccountManager::instance()->saveAccount(account);
+        const auto manager = installRegisteredDomain(QString::fromNSString(movedDomainIdentifier));
+        manager.synchronousServiceReply = YES;
+        serveExtension(manager, movedDomainIdentifier);
+
+        restartFileProvider();
+        OCC::Mac::FileProvider::instance()->configureXPC();
+        OCC::ConfigFile().setMacFileProviderModeEnabled(true);
+        account->setUrl(QUrl(u"https://cloud.example.test/new-root"_s));
+        OCC::AccountManager::instance()->saveAccount(account);
+        return accountState;
+    }
+
 private Q_SLOTS:
     void initTestCase()
     {
@@ -558,6 +604,7 @@ private Q_SLOTS:
         removedDomainIdentifiers = nil;
         pendingDomainAddition = nil;
         pendingDomainRemoval = nil;
+        domainAdded = nil;
         addedDomainIdentifiers = nil;
         addedDomainDisplayNames = nil;
         preservedDataUrl = nil;
@@ -565,6 +612,11 @@ private Q_SLOTS:
         deferDomainRemoval = false;
         domainRemovalCount = 0;
         lastRemovalMode = NSFileProviderDomainRemovalModeRemoveAll;
+        revealedPaths.clear();
+        // Deleting emits no finished signal, so a dialog left open by a failed test reveals nothing.
+        while (const auto dialog = QApplication::activeModalWidget()) {
+            delete dialog;
+        }
     }
 
     void domainEnumerationDistinguishesEmptySuccessFromFailure_data()
@@ -1300,6 +1352,57 @@ private Q_SLOTS:
         OCC::ConfigFile().setMacFileProviderModeEnabled(false);
     }
 
+    void settingsResetFinishesWhilePreservedDataDialogIsOpen()
+    {
+        if (!OCC::Mac::FileProvider::available()) {
+            QSKIP("File Provider is unavailable on this macOS version.");
+        }
+        installDomainLookupMocks();
+        const auto exchangeFileViewer = [] {
+            method_exchangeImplementations(class_getInstanceMethod(NSWorkspace.class, @selector(activateFileViewerSelectingURLs:)),
+                                           class_getInstanceMethod(TestWorkspace.class, @selector(activateFileViewerSelectingURLs:)));
+        };
+        exchangeFileViewer();
+        const auto restoreFileViewer = qScopeGuard(exchangeFileViewer);
+        // A modal loop in a main-queue block would block this test, Qt's timers included; a run loop timer can still end it.
+        const auto abortModalLoop = [NSTimer timerWithTimeInterval:setupTimeoutUpperBoundMs / 1000.0 repeats:YES block:^(NSTimer *) { [NSApp abortModal]; }];
+        [NSRunLoop.mainRunLoop addTimer:abortModalLoop forMode:NSRunLoopCommonModes];
+        const auto stopAbortingModalLoops = qScopeGuard([abortModalLoop] {
+            [abortModalLoop invalidate];
+        });
+        OCC::ConfigFile().setFileProviderDomainsAppSandboxMigrationCompleted(true);
+        const auto domainIdentifier = u"registered-domain"_s;
+        const auto account = addTestAccount(domainIdentifier)->account();
+        installRegisteredDomain(domainIdentifier);
+        const auto controller = OCC::Mac::FileProviderSettingsController::instance();
+        OCC::ConfigFile().setMacFileProviderModeEnabled(true);
+        const auto disableMode = qScopeGuard([] {
+            OCC::ConfigFile().setMacFileProviderModeEnabled(false);
+        });
+        preservedDataUrl = [NSURL fileURLWithPath:@"/tmp/preserved-file-provider-data"];
+        addedDomainIdentifiers = NSMutableArray.array;
+        deferDomainAddition = true;
+
+        controller->resetVfsForAccount(domainIdentifier);
+        QTRY_VERIFY_WITH_TIMEOUT(pendingDomainAddition != nil, setupTimeoutUpperBoundMs);
+        const auto replacement = addedDomainIdentifiers.firstObject;
+        const auto manager = installRegisteredDomain(QString::fromNSString(replacement));
+        manager.synchronousServiceReply = YES;
+        const auto extension = serveExtension(manager, replacement);
+        pendingDomainAddition(nil);
+
+        QTRY_VERIFY_WITH_TIMEOUT(!controller->isOperationInProgress(), setupTimeoutUpperBoundMs);
+        const QPointer dialog = qobject_cast<QMessageBox *>(QApplication::activeModalWidget());
+        QVERIFY(dialog);
+        QCOMPARE(account->fileProviderDomainIdentifier(), QString::fromNSString(replacement));
+        QCOMPARE(extension.configurationRequestCount, NSUInteger{1});
+        QVERIFY(revealedPaths.isEmpty());
+
+        dialog->button(QMessageBox::Ok)->click();
+        QCOMPARE(revealedPaths, QStringList{QString::fromNSString(preservedDataUrl.path)});
+        QTRY_VERIFY(!dialog);
+    }
+
     void changedBindingKeepsOriginalDomainAfterFailedRemoval()
     {
         if (!OCC::Mac::FileProvider::available()) {
@@ -1384,6 +1487,125 @@ private Q_SLOTS:
         QCOMPARE(addedDomainIdentifiers.count, 2);
         QCOMPARE(account->fileProviderDomainIdentifier(), QString::fromNSString(addedDomainIdentifiers.firstObject));
         QCOMPARE(account->fileProviderDomainIdentifier(), QString::fromNSString(addedDomainIdentifiers.lastObject));
+    }
+
+    void aFailedResetCompletesWithoutAnotherConnectionCheck_data()
+    {
+        QTest::addColumn<bool>("removalFails");
+        QTest::newRow("removal fails once") << true;
+        QTest::newRow("registration fails once") << false;
+    }
+
+    void aFailedResetCompletesWithoutAnotherConnectionCheck()
+    {
+        if (!OCC::Mac::FileProvider::available()) {
+            QSKIP("File Provider is unavailable on this macOS version.");
+        }
+        QFETCH(bool, removalFails);
+        const auto accountState = addAccountWithMovedDavRoot();
+        const auto disableMode = qScopeGuard([] {
+            OCC::ConfigFile().setMacFileProviderModeEnabled(false);
+        });
+        const auto controller = OCC::Mac::FileProviderSettingsController::instance();
+        const auto manager = (TestFileProviderManager *)discoveredManagers[movedDomainIdentifier];
+        __block TestClientCommunicationService *addedDomainExtension = nil;
+        domainAdded = ^(NSString *identifier) { addedDomainExtension = serveExtension(manager, identifier); };
+        auto &failure = removalFails ? removeDomainError : domainAdditionError;
+        failure = [NSError errorWithDomain:NSCocoaErrorDomain code:NSFileWriteUnknownError userInfo:nil];
+        const QSignalSpy operation(controller, &OCC::Mac::FileProviderSettingsController::operationInProgressChanged);
+        const QSignalSpy changed(controller, &OCC::Mac::FileProviderSettingsController::vfsEnabledForAccountChanged);
+
+        Q_EMIT accountState->fileProviderBindingValidated();
+        QTRY_COMPARE_WITH_TIMEOUT(operation.size(), 2, setupTimeoutUpperBoundMs);
+        QCOMPARE(changed.size(), 0);
+        failure = nil;
+
+        QTRY_COMPARE_WITH_TIMEOUT(changed.size(), 1, setupTimeoutUpperBoundMs);
+        QCOMPARE(accountState->account()->fileProviderDomainIdentifier(), QString::fromNSString(addedDomainExtension.domainIdentifier));
+        QCOMPARE(QString::fromNSString(addedDomainExtension.serverUrl), u"https://cloud.example.test/new-root"_s);
+    }
+
+    void aFailingResetStopsRetryingAfterTheLastRetry()
+    {
+        if (!OCC::Mac::FileProvider::available()) {
+            QSKIP("File Provider is unavailable on this macOS version.");
+        }
+        const auto accountState = addAccountWithMovedDavRoot();
+        const auto disableMode = qScopeGuard([] {
+            OCC::ConfigFile().setMacFileProviderModeEnabled(false);
+        });
+        const auto controller = OCC::Mac::FileProviderSettingsController::instance();
+        removeDomainError = [NSError errorWithDomain:NSCocoaErrorDomain code:NSFileWriteUnknownError userInfo:nil];
+        const QSignalSpy operation(controller, &OCC::Mac::FileProviderSettingsController::operationInProgressChanged);
+        // Every attempt starts and finishes an operation.
+        const auto operationChanges = 2 * (1 + resetRetries);
+
+        Q_EMIT accountState->fileProviderBindingValidated();
+        // QTRY_COMPARE would wait three times as long on failure, beyond QtTest's 5-minute limit for a test function.
+        QVERIFY(QTest::qWaitFor(
+            [&operation] {
+                return operation.size() >= operationChanges;
+            },
+            resetRetryDelaysMs + setupTimeoutUpperBoundMs));
+        QTest::qWait(longestResetRetryDelayMs + firstResetRetryDelayMs);
+        QCOMPARE(operation.size(), operationChanges);
+        QCOMPARE(accountState->account()->fileProviderDomainIdentifier(), QString::fromNSString(movedDomainIdentifier));
+    }
+
+    void aResetFailingWhileARetryIsPendingSchedulesNoOtherRetry()
+    {
+        if (!OCC::Mac::FileProvider::available()) {
+            QSKIP("File Provider is unavailable on this macOS version.");
+        }
+        const auto accountState = addAccountWithMovedDavRoot();
+        const auto disableMode = qScopeGuard([] {
+            OCC::ConfigFile().setMacFileProviderModeEnabled(false);
+        });
+        const auto controller = OCC::Mac::FileProviderSettingsController::instance();
+        removeDomainError = [NSError errorWithDomain:NSCocoaErrorDomain code:NSFileWriteUnknownError userInfo:nil];
+        const QSignalSpy operation(controller, &OCC::Mac::FileProviderSettingsController::operationInProgressChanged);
+        const QSignalSpy changed(controller, &OCC::Mac::FileProviderSettingsController::vfsEnabledForAccountChanged);
+
+        Q_EMIT accountState->fileProviderBindingValidated();
+        Q_EMIT accountState->fileProviderBindingValidated();
+        // Both resets and the first retry failed.
+        QTRY_COMPARE_WITH_TIMEOUT(operation.size(), 6, setupTimeoutUpperBoundMs);
+        // The second retry is due 2 seconds after the first one.
+        QTest::qWait(firstResetRetryDelayMs);
+        QCOMPARE(operation.size(), 6);
+
+        removeDomainError = nil;
+        QTRY_COMPARE_WITH_TIMEOUT(changed.size(), 1, setupTimeoutUpperBoundMs);
+        QCOMPARE(operation.size(), 8);
+    }
+
+    void aPendingRetryDoesNothingAfterAnotherResetSucceeded()
+    {
+        if (!OCC::Mac::FileProvider::available()) {
+            QSKIP("File Provider is unavailable on this macOS version.");
+        }
+        const auto accountState = addAccountWithMovedDavRoot();
+        const auto disableMode = qScopeGuard([] {
+            OCC::ConfigFile().setMacFileProviderModeEnabled(false);
+        });
+        const auto controller = OCC::Mac::FileProviderSettingsController::instance();
+        addedDomainIdentifiers = NSMutableArray.array;
+        removeDomainError = [NSError errorWithDomain:NSCocoaErrorDomain code:NSFileWriteUnknownError userInfo:nil];
+        const QSignalSpy operation(controller, &OCC::Mac::FileProviderSettingsController::operationInProgressChanged);
+        const QSignalSpy changed(controller, &OCC::Mac::FileProviderSettingsController::vfsEnabledForAccountChanged);
+
+        Q_EMIT accountState->fileProviderBindingValidated();
+        QTRY_COMPARE_WITH_TIMEOUT(operation.size(), 4, setupTimeoutUpperBoundMs);
+        removeDomainError = nil;
+        Q_EMIT accountState->fileProviderBindingValidated();
+        QTRY_COMPARE_WITH_TIMEOUT(changed.size(), 1, setupTimeoutUpperBoundMs);
+        const auto replacement = accountState->account()->fileProviderDomainIdentifier();
+
+        // The retry still pending from the second failed attempt is due after 2 seconds.
+        QTest::qWait(3 * firstResetRetryDelayMs);
+        QCOMPARE(operation.size(), 6);
+        QCOMPARE(addedDomainIdentifiers.count, 1);
+        QCOMPARE(accountState->account()->fileProviderDomainIdentifier(), replacement);
     }
 
     void fileProviderAccountUpdate_data()
@@ -2339,5 +2561,5 @@ private Q_SLOTS:
     }
 };
 
-QTEST_GUILESS_MAIN(TestFileProviderXPCUtils)
+QTEST_MAIN(TestFileProviderXPCUtils)
 #include "testfileproviderxpcutils.moc"

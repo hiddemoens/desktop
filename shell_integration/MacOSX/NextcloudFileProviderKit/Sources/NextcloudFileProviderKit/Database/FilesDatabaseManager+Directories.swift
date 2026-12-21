@@ -103,19 +103,23 @@ public extension FilesDatabaseManager {
     ///   strict-pinned item is refused by the framework with -2008 NonEvictable
     ///   (#9891). Pinning propagates the flag to every descendant, so this also
     ///   excludes items strict-pinned via an ancestor.
-    /// The `+ "/"` on the prefix branch keeps a sibling like `.../folderX` from
-    /// matching the directory `.../folder`.
+    /// The `+ "/"` on the range below the directory keeps a sibling like
+    /// `.../folderX` from matching the directory `.../folder`.
+    ///
+    /// The files in the directory and those below it are looked up separately,
+    /// so each lookup carries the whole condition of the index of evictable
+    /// files and SQLite can search that index.
     ///
     func hasEvictableDescendantFile(directoryMetadata: SendableItemMetadata) -> Bool {
         let directoryServerUrl = fullServerPathUrl(for: directoryMetadata)
 
         return read("Could not look up evictable descendants of a directory.", [.url: directoryServerUrl]) { db in
-            try !ItemMetadataRecord
-                .filter(
-                    ItemMetadataRecord.isEvictableFile
-                        && ItemMetadataRecord.hasServerUrl(equalTo: directoryServerUrl, includingDescendants: true)
-                )
-                .isEmpty(db)
+            try [
+                ItemMetadataRecord.hasServerUrl(equalTo: directoryServerUrl, includingDescendants: false),
+                ItemMetadataRecord.hasServerUrl(below: directoryServerUrl)
+            ].contains { location in
+                try !ItemMetadataRecord.filter(ItemMetadataRecord.isEvictableFile && location).isEmpty(db)
+            }
         } ?? false
     }
 
@@ -300,6 +304,8 @@ public extension FilesDatabaseManager {
     ///
     /// When a page returns a child, its database record gets a sync time at or after the listing start.
     /// Only children with an earlier sync time can be marked deleted.
+    /// A listing which started later than now concludes nothing: the clock was set back since, and the store sets stamps from the future back to the current time, those of the children the listing returned included.
+    /// Neither does a listing during which this manager set stamps back, even once the clock has passed its start again.
     /// Keep a deleted directory's descendants available for a later listing that finds it at its new path.
     /// Report existing tombstones again until change delivery acknowledges them.
     ///
@@ -307,18 +313,28 @@ public extension FilesDatabaseManager {
     ///   - directoryServerUrl: The directory's full remote path.
     ///   - account: The NextcloudKit account identifier that scopes the child lookup.
     ///   - listingStart: When the listing's first page was requested.
+    ///   - syncTimeCorrection: The ``syncTimeCorrection`` read before the listing's first page was requested. `nil`, from a listing which did not record one, concludes nothing.
     ///   - expectedDirectoryOcId: The directory ID to validate at that path. `nil` skips the identity check.
     ///   - isCancelled: Reports whether to abandon the write because the listing was cancelled or superseded.
-    /// - Returns: The previous state of the tombstoned rows, or `nil` if the listing is stale, cancelled, or the write fails.
+    /// - Returns: The previous state of the tombstoned rows, or `nil` if the listing is stale, cancelled or started later than now, if this manager may have set stamps back since it started, or if the write fails.
     func deleteChildrenNotListed(
         of directoryServerUrl: String,
         account: String,
         since listingStart: Date,
+        syncTimeCorrection: UUID?,
         expectedDirectoryOcId: String? = nil,
         isCancelled: @Sendable @escaping () -> Bool = { false }
     ) -> [SendableItemMetadata]? {
-        write("Could not tombstone the children a paginated listing no longer returns.", [.url: directoryServerUrl], durability: .relaxed) { db in
+        write("Could not tombstone the children a paginated listing no longer returns.", [.url: directoryServerUrl], durability: .relaxed) { db -> [SendableItemMetadata]? in
             guard !isCancelled() else { throw CancellationError() }
+            guard listingStart <= Date() else {
+                logger.info("Concluding no deletion: the clock was set back to before the listing started.", [.url: directoryServerUrl])
+                return nil
+            }
+            guard syncTimeCorrection == self.syncTimeCorrection else {
+                logger.info("Concluding no deletion: the store may have set stamps back since the listing started.", [.url: directoryServerUrl])
+                return nil
+            }
             if let expectedDirectoryOcId {
                 try checkLiveListingDirectory(ocId: expectedDirectoryOcId, path: directoryServerUrl, in: db)
             }
@@ -345,7 +361,7 @@ public extension FilesDatabaseManager {
 
             guard !isCancelled() else { throw CancellationError() }
             return deleted
-        }
+        } ?? nil
     }
 
     func renameDirectoryAndPropagateToChildren(
@@ -557,10 +573,15 @@ extension FilesDatabaseManager {
             let movedServerUrl = oldServerUrl.replacingOccurrences(
                 of: oldDirectoryServerUrl, with: newDirectoryServerUrl
             )
+            // The row keeps its parent and name, so the system sees no change, unless clearing a lock token changes its capabilities and version.
+            let unchangedSince = try childItem.lockToken == nil ? revision(ocId: childItem.ocId, in: db) : nil
             childItem.updateLocation(serverUrl: movedServerUrl, fileName: childItem.fileName)
             childItem.lockToken = nil
             childItem.syncTime = Date()
             try childItem.upsertRow(db)
+            if let unchangedSince {
+                try carryReportedMark(ocId: childItem.ocId, unchangedSince: unchangedSince, in: db)
+            }
             movedChildren.append(childItem.metadata)
             logger.debug(
                 """
