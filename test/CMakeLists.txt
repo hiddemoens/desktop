@@ -60,6 +60,7 @@ set_tests_properties(LoggerDebugTest PROPERTIES ENVIRONMENT "QT_LOGGING_RULES=;Q
 
 nextcloud_add_test(ClientSideEncryption)
 nextcloud_add_test(ClientSideEncryptionV2)
+nextcloud_add_test(UploadLockState)
 
 nextcloud_add_test(ExcludedFiles)
 
@@ -70,6 +71,9 @@ if (APPLE)
 endif()
 
 nextcloud_add_test(SyncEngine)
+if(NOT WIN32)
+    add_dependencies(SyncEngineTest nextcloudsync_vfs_suffix)
+endif()
 nextcloud_add_test(SyncVirtualFiles)
 add_dependencies(SyncVirtualFilesTest nextcloudsync_vfs_suffix)
 
@@ -81,6 +85,7 @@ nextcloud_add_test(Download)
 nextcloud_add_test(ChunkingNg)
 nextcloud_add_test(AsyncOp)
 nextcloud_add_test(UploadReset)
+nextcloud_add_test(E2eeUploadDiscovery)
 nextcloud_add_test(AllFilesDeleted)
 nextcloud_add_test(Blacklist)
 nextcloud_add_test(LocalDiscovery)
